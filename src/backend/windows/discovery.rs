@@ -26,30 +26,22 @@ fn progman<O: Win32Ops + ?Sized>(ops: &O) -> Result<Hwnd, BackendError> {
 }
 
 /// Live extended style only, never the OS build (WinDesktopCore.cs:151-175).
-fn layout_of<O: Win32Ops + ?Sized>(ops: &O, progman: Hwnd, worker_w_parent: bool) -> Layout {
+fn layout_of<O: Win32Ops + ?Sized>(ops: &O, progman: Hwnd) -> Layout {
     match ops.get_extended_style(progman) {
         None => Layout::Unknown,
-        Some(ex) if ex & WS_EX_NOREDIRECTIONBITMAP != 0 => Layout::Raised {
-            is_worker_w_parent: worker_w_parent,
-        },
+        Some(ex) if ex & WS_EX_NOREDIRECTIONBITMAP != 0 => Layout::Raised,
         Some(_) => Layout::Classic,
     }
 }
 
-pub fn detect_layout<O: Win32Ops + ?Sized>(
-    ops: &O,
-    worker_w_parent: bool,
-) -> Result<Layout, BackendError> {
-    Ok(layout_of(ops, progman(ops)?, worker_w_parent))
+pub fn detect_layout<O: Win32Ops + ?Sized>(ops: &O) -> Result<Layout, BackendError> {
+    Ok(layout_of(ops, progman(ops)?))
 }
 
 /// Not pure: sends 0x052C, which may create windows in Explorer.
-pub fn discover_shell<O: Win32Ops + ?Sized>(
-    ops: &O,
-    worker_w_parent: bool,
-) -> Result<ShellTree, BackendError> {
+pub fn discover_shell<O: Win32Ops + ?Sized>(ops: &O) -> Result<ShellTree, BackendError> {
     let progman = progman(ops)?;
-    let layout = layout_of(ops, progman, worker_w_parent);
+    let layout = layout_of(ops, progman);
 
     // WinDesktopCore.cs:177-217
     ops.send_message_timeout(progman, SPAWN_WORKER_W, 0xD, 0x1, 1000);
@@ -60,22 +52,39 @@ pub fn discover_shell<O: Win32Ops + ?Sized>(
         if let Some(found) = ops.find_window_ex(Some(top), None, "SHELLDLL_DefView", None) {
             def_view = Some(found);
             // Last match wins, even if it has no following WorkerW.
+            // Deliberate and Lively-faithful: WinDesktopCore.cs:177-217
+            // overwrites workerW on every DefView match. Harmless for the raised
+            // layout when Progman has a WorkerW child, because the override
+            // just below replaces this result. Without that child, this value
+            // is the fallback and does matter.
             worker_w = ops.find_window_ex(None, Some(top), "WorkerW", None);
         }
     }
 
-    // WinDesktopCore.cs:199-230: raised desktop keeps both under Progman.
-    if matches!(layout, Layout::Raised { .. }) {
+    // WinDesktopCore.cs:199-230: raised desktop keeps DefView and WorkerW under
+    // Progman. Where WorkerW is found decides `is_worker_w_parent`.
+    let mut progman_child = None;
+    if layout == Layout::Raised {
         def_view = ops.find_window_ex(Some(progman), None, "SHELLDLL_DefView", None);
-        worker_w = ops.find_window_ex(Some(progman), None, "WorkerW", None);
+        progman_child = ops.find_window_ex(Some(progman), None, "WorkerW", None);
     }
+    let is_worker_w_parent = progman_child.is_none();
+    let worker_w = progman_child.or(worker_w);
 
-    tracing::debug!(?progman, ?def_view, ?worker_w, ?layout, "shell discovery");
+    tracing::debug!(
+        ?progman,
+        ?def_view,
+        ?worker_w,
+        ?layout,
+        is_worker_w_parent,
+        "shell discovery"
+    );
     let tree = ShellTree {
         progman,
         def_view: def_view.ok_or(BackendError::Missing(ShellWindow::DefView))?,
         worker_w: worker_w.ok_or(BackendError::Missing(ShellWindow::WorkerW))?,
         layout,
+        is_worker_w_parent,
     };
     log_tree(ops, &tree);
     Ok(tree)

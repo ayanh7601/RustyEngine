@@ -39,7 +39,7 @@ pub enum RecoveryAction {
     Ignore,
 }
 
-/// The `is_worker_w_parent` argument is authoritative over the copy in `layout`.
+/// Pass the flag from the `ShellTree` that was live when the event arrived.
 pub fn decide_recovery(
     event: ShellEvent,
     layout: Layout,
@@ -48,7 +48,7 @@ pub fn decide_recovery(
     match event {
         ShellEvent::ExplorerRestart { .. } => RecoveryAction::ResetWallpaper,
         ShellEvent::WorkerWDestroyed => match layout {
-            Layout::Raised { .. } if !is_worker_w_parent => RecoveryAction::PreserveAndReposition,
+            Layout::Raised if !is_worker_w_parent => RecoveryAction::PreserveAndReposition,
             _ => RecoveryAction::ResetWallpaper,
         },
         ShellEvent::DisplayChange => RecoveryAction::DelegateToCore,
@@ -115,14 +115,11 @@ impl WorkerWWatch {
 }
 
 /// Discovery for a reset: one retry after 500 ms. Blocks the calling thread.
-pub fn rebuild_shell_with_retry<O: Win32Ops + ?Sized>(
-    ops: &O,
-    worker_w_parent: bool,
-) -> Result<ShellTree, BackendError> {
-    discover_shell(ops, worker_w_parent).or_else(|error| {
+pub fn rebuild_shell_with_retry<O: Win32Ops + ?Sized>(ops: &O) -> Result<ShellTree, BackendError> {
+    discover_shell(ops).or_else(|error| {
         tracing::warn!(%error, "discovery failed; retrying once");
         ops.sleep(DISCOVERY_RETRY_DELAY);
-        discover_shell(ops, worker_w_parent)
+        discover_shell(ops)
     })
 }
 
@@ -139,14 +136,9 @@ pub struct PreserveReport {
 pub fn preserve_and_reposition<O: Win32Ops + ?Sized>(
     ops: &O,
     surfaces: &[SurfaceHandle],
-    worker_w_parent: bool,
 ) -> Result<PreserveReport, BackendError> {
-    let shell = discover_shell(ops, worker_w_parent)?;
-    if shell.layout
-        != (Layout::Raised {
-            is_worker_w_parent: false,
-        })
-    {
+    let shell = discover_shell(ops)?;
+    if shell.layout != Layout::Raised || shell.is_worker_w_parent {
         return Err(BackendError::LayoutChanged(shell.layout));
     }
     let failed = surfaces

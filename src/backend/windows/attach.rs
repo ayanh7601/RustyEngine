@@ -20,15 +20,11 @@ pub enum ZOrder {
 
 const Z_FLAGS: u32 = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
 
-pub fn mode_for_layout(layout: Layout) -> Option<AttachMode> {
+pub fn mode_for_layout(layout: Layout, is_worker_w_parent: bool) -> Option<AttachMode> {
     match layout {
         Layout::Classic => Some(AttachMode::Classic),
-        Layout::Raised {
-            is_worker_w_parent: false,
-        } => Some(AttachMode::RaisedChild),
-        Layout::Raised {
-            is_worker_w_parent: true,
-        } => Some(AttachMode::RaisedWorkerWParent),
+        Layout::Raised if is_worker_w_parent => Some(AttachMode::RaisedWorkerWParent),
+        Layout::Raised => Some(AttachMode::RaisedChild),
         Layout::Unknown => None,
     }
 }
@@ -58,7 +54,7 @@ pub fn ensure_z_order<O: Win32Ops + ?Sized>(
     ops: &O,
     shell: &ShellTree,
 ) -> Result<ZOrder, BackendError> {
-    if mode_for_layout(shell.layout) != Some(AttachMode::RaisedChild) {
+    if mode_for_layout(shell.layout, shell.is_worker_w_parent) != Some(AttachMode::RaisedChild) {
         return Ok(ZOrder::NotApplicable);
     }
     let failed = BackendError::ZOrderRepairFailed(shell.worker_w);
@@ -95,7 +91,7 @@ pub fn attach<O: Win32Ops + ?Sized>(
     surface: &SurfaceHandle,
     shell: &ShellTree,
 ) -> AttachOutcome {
-    let Some(mode) = mode_for_layout(shell.layout) else {
+    let Some(mode) = mode_for_layout(shell.layout, shell.is_worker_w_parent) else {
         return AttachOutcome::DiscoveryFailed;
     };
     // A null parent would make SetParent "succeed" by moving to the desktop.
@@ -144,7 +140,7 @@ fn classify_z_order(result: Result<ZOrder, BackendError>) -> AttachOutcome {
         Ok(ZOrder::Repaired) => AttachOutcome::AttachedButZOrderWrong,
         Err(error) => {
             tracing::error!(%error, "z-order repair failed");
-            AttachOutcome::AttachedButZOrderWrong
+            AttachOutcome::AttachedButZOrderUnrepaired
         }
     }
 }

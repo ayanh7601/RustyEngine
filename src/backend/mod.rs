@@ -35,7 +35,7 @@ pub struct MonitorId(pub String);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
     Classic,
-    Raised { is_worker_w_parent: bool },
+    Raised,
     Unknown,
 }
 
@@ -46,6 +46,9 @@ pub struct ShellTree {
     pub def_view: Hwnd,
     pub worker_w: Hwnd,
     pub layout: Layout,
+    /// Derived by discovery: false when WorkerW is a Progman child, true when
+    /// it is a top-level sibling of the DefView host. Ignored for `Classic`.
+    pub is_worker_w_parent: bool,
 }
 
 /// Result of an attach attempt.
@@ -53,9 +56,11 @@ pub struct ShellTree {
 pub enum AttachOutcome {
     /// Parent set and z-order verified (or no z-order check applies).
     Attached,
-    /// Parent set, but the z-order check found a problem. A repair was
-    /// attempted; if the repair call itself failed, an error is also logged.
+    /// Parent set; the z-order was wrong and the repair call succeeded. The
+    /// order is not re-read afterwards.
     AttachedButZOrderWrong,
+    /// Parent set, but the repair call failed: the z-order is still wrong.
+    AttachedButZOrderUnrepaired,
     /// A Win32 mutation failed (normally SetParent). The surface is retained.
     AttachFailed,
     /// Progman / DefView / WorkerW missing, or the layout is unknown.

@@ -7,31 +7,31 @@ use super::{BackendError, ShellWindow, WindowsBackend};
 use crate::backend::{AttachOutcome, DesktopBackend, Hwnd, Layout, ShellTree, SurfaceHandle};
 
 const FLAGS: u32 = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-const RAISED: Layout = Layout::Raised {
-    is_worker_w_parent: false,
-};
-const RAISED_WP: Layout = Layout::Raised {
-    is_worker_w_parent: true,
-};
+// (layout, is_worker_w_parent)
+const RAISED: (Layout, bool) = (Layout::Raised, false);
+const RAISED_WP: (Layout, bool) = (Layout::Raised, true);
+const CLASSIC: (Layout, bool) = (Layout::Classic, false);
+const UNKNOWN: (Layout, bool) = (Layout::Unknown, false);
 
 fn surface() -> SurfaceHandle {
     SurfaceHandle::from_raw(SURFACE)
 }
 
-fn tree(layout: Layout) -> ShellTree {
+fn tree((layout, is_worker_w_parent): (Layout, bool)) -> ShellTree {
     ShellTree {
         progman: PROGMAN,
         def_view: DEF_VIEW,
         worker_w: WORKER_W,
         layout,
+        is_worker_w_parent,
     }
 }
 
 fn backend(mock: MockWin32) -> WindowsBackend<MockWin32> {
-    WindowsBackend::new(mock, false)
+    WindowsBackend::new(mock)
 }
 
-fn attach_with(mock: MockWin32, layout: Layout) -> (AttachOutcome, Vec<super::mock::Call>) {
+fn attach_with(mock: MockWin32, layout: (Layout, bool)) -> (AttachOutcome, Vec<super::mock::Call>) {
     let b = backend(mock);
     let outcome = b.attach(&surface(), &tree(layout));
     (outcome, b.ops().calls())
@@ -41,7 +41,7 @@ fn attach_with(mock: MockWin32, layout: Layout) -> (AttachOutcome, Vec<super::mo
 
 #[test]
 fn explorer_restart_always_resets() {
-    for layout in [Layout::Classic, RAISED, RAISED_WP, Layout::Unknown] {
+    for layout in [Layout::Classic, Layout::Raised, Layout::Unknown] {
         for flag in [false, true] {
             let e = ShellEvent::ExplorerRestart { new_pid: 2 };
             assert_eq!(
@@ -56,8 +56,8 @@ fn explorer_restart_always_resets() {
 fn worker_w_destroyed_rows() {
     use RecoveryAction::*;
     let d = |l, f| decide_recovery(ShellEvent::WorkerWDestroyed, l, f);
-    assert_eq!(d(RAISED, false), PreserveAndReposition);
-    assert_eq!(d(RAISED_WP, true), ResetWallpaper);
+    assert_eq!(d(Layout::Raised, false), PreserveAndReposition);
+    assert_eq!(d(Layout::Raised, true), ResetWallpaper);
     assert_eq!(d(Layout::Classic, false), ResetWallpaper);
     assert_eq!(d(Layout::Classic, true), ResetWallpaper);
     assert_eq!(d(Layout::Unknown, false), ResetWallpaper);
@@ -65,7 +65,7 @@ fn worker_w_destroyed_rows() {
 
 #[test]
 fn display_change_is_delegated_to_core() {
-    for layout in [Layout::Classic, RAISED, RAISED_WP] {
+    for layout in [Layout::Classic, Layout::Raised] {
         for flag in [false, true] {
             assert_eq!(
                 decide_recovery(ShellEvent::DisplayChange, layout, flag),
@@ -81,7 +81,7 @@ fn taskbar_created_is_ignored_unless_the_pid_changes() {
     m.explorer_pid.set(Some(7));
     let mut tracker = ExplorerPidTracker::new(&m);
     for flag in [false, true] {
-        for layout in [Layout::Classic, RAISED] {
+        for layout in [Layout::Classic, Layout::Raised] {
             assert_eq!(
                 tracker.on_taskbar_created(&m, layout, flag),
                 RecoveryAction::Ignore
@@ -90,16 +90,16 @@ fn taskbar_created_is_ignored_unless_the_pid_changes() {
     }
     m.explorer_pid.set(None);
     assert_eq!(
-        tracker.on_taskbar_created(&m, RAISED, false),
+        tracker.on_taskbar_created(&m, Layout::Raised, false),
         RecoveryAction::Ignore
     );
     m.explorer_pid.set(Some(8));
     assert_eq!(
-        tracker.on_taskbar_created(&m, RAISED, false),
+        tracker.on_taskbar_created(&m, Layout::Raised, false),
         RecoveryAction::ResetWallpaper
     );
     assert_eq!(
-        tracker.on_taskbar_created(&m, RAISED, false),
+        tracker.on_taskbar_created(&m, Layout::Raised, false),
         RecoveryAction::Ignore
     );
 }
@@ -120,13 +120,13 @@ fn worker_w_watch_fires_once_for_the_watched_window_only() {
 fn rebuild_retries_exactly_once_after_500ms() {
     let m = MockWin32::raised();
     m.progman_misses.set(1);
-    assert!(rebuild_shell_with_retry(&m, false).is_ok());
+    assert!(rebuild_shell_with_retry(&m).is_ok());
     assert_eq!(m.calls().iter().filter(|c| **c == Sleep(500)).count(), 1);
 
     let m = MockWin32::raised();
     m.progman_misses.set(2);
     assert_eq!(
-        rebuild_shell_with_retry(&m, false).unwrap_err(),
+        rebuild_shell_with_retry(&m).unwrap_err(),
         BackendError::Missing(ShellWindow::Progman)
     );
     assert_eq!(m.calls().iter().filter(|c| **c == Sleep(500)).count(), 1);
@@ -135,7 +135,7 @@ fn rebuild_retries_exactly_once_after_500ms() {
 #[test]
 fn rebuild_does_not_sleep_when_discovery_succeeds() {
     let m = MockWin32::raised();
-    rebuild_shell_with_retry(&m, false).unwrap();
+    rebuild_shell_with_retry(&m).unwrap();
     assert!(!m.calls().contains(&Sleep(500)));
 }
 
@@ -144,7 +144,7 @@ fn preserve_repositions_then_checks_z_order_without_reparenting() {
     let mut m = MockWin32::raised();
     m.descendants = vec![DEF_VIEW, SURFACE, WORKER_W];
     let surfaces = [surface(), SurfaceHandle::from_raw(OTHER)];
-    let report = preserve_and_reposition(&m, &surfaces, false).unwrap();
+    let report = preserve_and_reposition(&m, &surfaces).unwrap();
     assert!(report.failed.is_empty());
     let calls: Vec<_> = m
         .calls()
@@ -165,7 +165,7 @@ fn preserve_repositions_then_checks_z_order_without_reparenting() {
 fn preserve_reports_failed_surfaces() {
     let mut m = MockWin32::raised();
     m.fail_pos_of = Some(SURFACE);
-    let report = preserve_and_reposition(&m, &[surface()], false).unwrap();
+    let report = preserve_and_reposition(&m, &[surface()]).unwrap();
     assert_eq!(report.failed, vec![SURFACE]);
 }
 
@@ -173,7 +173,7 @@ fn preserve_reports_failed_surfaces() {
 fn preserve_refuses_when_the_layout_changed() {
     let m = MockWin32::classic();
     assert_eq!(
-        preserve_and_reposition(&m, &[surface()], false).unwrap_err(),
+        preserve_and_reposition(&m, &[surface()]).unwrap_err(),
         BackendError::LayoutChanged(Layout::Classic)
     );
 }
@@ -193,15 +193,15 @@ fn attach_mode_follows_style_and_flag() {
         select_attach_mode(bit, true),
         AttachMode::RaisedWorkerWParent
     );
-    assert_eq!(mode_for_layout(Layout::Unknown), None);
+    assert_eq!(mode_for_layout(Layout::Unknown, false), None);
 }
 
 #[test]
 fn detect_layout_reads_progman_style_without_mutating() {
     let b = backend(MockWin32::classic());
     assert_eq!(b.detect_layout(), Ok(Layout::Classic));
-    let b = WindowsBackend::new(MockWin32::raised(), true);
-    assert_eq!(b.detect_layout(), Ok(RAISED_WP));
+    let b = backend(MockWin32::raised());
+    assert_eq!(b.detect_layout(), Ok(Layout::Raised));
     assert!(b.ops().calls().is_empty());
 }
 
@@ -307,7 +307,7 @@ fn style_bits_are_preserved_and_layered_is_not_added_twice() {
 #[test]
 fn classic_and_worker_w_parent_only_set_parent() {
     for (m, layout) in [
-        (MockWin32::classic(), Layout::Classic),
+        (MockWin32::classic(), CLASSIC),
         (MockWin32::raised(), RAISED_WP),
     ] {
         let (outcome, calls) = attach_with(m, layout);
@@ -320,7 +320,7 @@ fn classic_and_worker_w_parent_only_set_parent() {
 
 #[test]
 fn zero_set_parent_fails_every_mode_and_stops_there() {
-    for layout in [Layout::Classic, RAISED, RAISED_WP] {
+    for layout in [CLASSIC, RAISED, RAISED_WP] {
         let mut m = MockWin32::raised();
         m.fail_set_parent = true;
         let (outcome, calls) = attach_with(m, layout);
@@ -345,7 +345,7 @@ fn failed_repair_is_still_parented_but_wrong() {
     m.fail_pos_of = Some(WORKER_W);
     assert_eq!(
         attach_with(m, RAISED).0,
-        AttachOutcome::AttachedButZOrderWrong
+        AttachOutcome::AttachedButZOrderUnrepaired
     );
 }
 
@@ -371,11 +371,11 @@ fn any_failed_mutation_in_raised_child_is_attach_failed() {
 #[test]
 fn null_handles_never_reach_win32() {
     let b = backend(MockWin32::raised());
-    let mut t = tree(Layout::Classic);
+    let mut t = tree(CLASSIC);
     t.worker_w = Hwnd(0); // SetParent(x, NULL) would detach to the desktop.
     assert_eq!(b.attach(&surface(), &t), AttachOutcome::DiscoveryFailed);
     assert_eq!(
-        b.attach(&surface(), &tree(Layout::Unknown)),
+        b.attach(&surface(), &tree(UNKNOWN)),
         AttachOutcome::DiscoveryFailed
     );
     let null = SurfaceHandle::from_raw(Hwnd(0));
@@ -385,7 +385,7 @@ fn null_handles_never_reach_win32() {
 
 // ---- z-order verification ----
 
-fn z_calls(descendants: Vec<Hwnd>, layout: Layout) -> Vec<super::mock::Call> {
+fn z_calls(descendants: Vec<Hwnd>, layout: (Layout, bool)) -> Vec<super::mock::Call> {
     let mut m = MockWin32::raised();
     m.descendants = descendants;
     let b = backend(m);
@@ -415,7 +415,7 @@ fn z_order_counts_grandchildren_like_lively() {
 
 #[test]
 fn z_order_is_skipped_outside_raised_child_layout() {
-    assert!(z_calls(vec![], Layout::Classic).is_empty());
+    assert!(z_calls(vec![], CLASSIC).is_empty());
     assert!(z_calls(vec![], RAISED_WP).is_empty());
 }
 
@@ -429,3 +429,48 @@ fn z_order_repair_failure_is_an_error() {
         Err(BackendError::ZOrderRepairFailed(WORKER_W))
     );
 }
+
+// ---- derived is_worker_w_parent ----
+
+/// Raised desktop where the only WorkerW is a top-level sibling of Progman.
+fn raised_with_sibling_worker_w() -> MockWin32 {
+    let mut m = MockWin32::raised();
+    m.windows.remove(&(Some(PROGMAN), None, "WorkerW"));
+    m.windows
+        .insert((Some(PROGMAN), None, "SHELLDLL_DefView"), DEF_VIEW);
+    m.windows.insert((None, Some(PROGMAN), "WorkerW"), OTHER);
+    m
+}
+
+#[test]
+fn progman_child_worker_w_is_not_worker_w_parent() {
+    let t = backend(MockWin32::raised()).discover_shell().unwrap();
+    assert_eq!((t.worker_w, t.is_worker_w_parent), (WORKER_W, false));
+}
+
+#[test]
+fn top_level_sibling_worker_w_is_worker_w_parent() {
+    let t = backend(raised_with_sibling_worker_w())
+        .discover_shell()
+        .unwrap();
+    assert_eq!((t.worker_w, t.is_worker_w_parent), (OTHER, true));
+}
+
+#[test]
+fn flag_is_rederived_after_the_tree_changes() {
+    let before = rebuild_shell_with_retry(&raised_with_sibling_worker_w()).unwrap();
+    let after = rebuild_shell_with_retry(&MockWin32::raised()).unwrap();
+    assert!(before.is_worker_w_parent);
+    assert!(!after.is_worker_w_parent);
+}
+
+// Future runtime verification (not implemented; see README, "Unresolved"):
+//
+// #[cfg(windows)]
+// #[test]
+// #[ignore = "needs an interactive Windows desktop"]
+// fn log_live_shell_tree() {
+//     // Install a DEBUG tracing subscriber, create a window, then call
+//     // detect_layout, discover_shell and attach with `RealWin32`.
+//     // Compare the logged tree with Spy++.
+// }

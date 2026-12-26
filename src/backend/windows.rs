@@ -30,17 +30,11 @@ pub enum BackendError {
 
 pub struct WindowsBackend<O: Win32Ops> {
     ops: O,
-    /// Lively's `IsWorkerWParent`. The spec never says how it is determined, so
-    /// the caller supplies it. See README, "Ambiguities".
-    worker_w_parent: bool,
 }
 
 impl<O: Win32Ops> WindowsBackend<O> {
-    pub fn new(ops: O, worker_w_parent: bool) -> Self {
-        Self {
-            ops,
-            worker_w_parent,
-        }
+    pub fn new(ops: O) -> Self {
+        Self { ops }
     }
 
     pub fn ops(&self) -> &O {
@@ -67,11 +61,11 @@ impl<O: Win32Ops> DesktopBackend for WindowsBackend<O> {
     type Error = BackendError;
 
     fn detect_layout(&self) -> Result<Layout, BackendError> {
-        discovery::detect_layout(&self.ops, self.worker_w_parent)
+        discovery::detect_layout(&self.ops)
     }
 
     fn discover_shell(&self) -> Result<ShellTree, BackendError> {
-        discovery::discover_shell(&self.ops, self.worker_w_parent)
+        discovery::discover_shell(&self.ops)
     }
 
     fn attach(&self, surface: &SurfaceHandle, shell: &ShellTree) -> AttachOutcome {
