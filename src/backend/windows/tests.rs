@@ -1,0 +1,431 @@
+use super::attach::*;
+use super::mock::{Call::*, *};
+use super::recovery::*;
+use super::win32::HwndInsertAfter::{Bottom, Window};
+use super::win32::*;
+use super::{BackendError, ShellWindow, WindowsBackend};
+use crate::backend::{AttachOutcome, DesktopBackend, Hwnd, Layout, ShellTree, SurfaceHandle};
+
+const FLAGS: u32 = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+const RAISED: Layout = Layout::Raised {
+    is_worker_w_parent: false,
+};
+const RAISED_WP: Layout = Layout::Raised {
+    is_worker_w_parent: true,
+};
+
+fn surface() -> SurfaceHandle {
+    SurfaceHandle::from_raw(SURFACE)
+}
+
+fn tree(layout: Layout) -> ShellTree {
+    ShellTree {
+        progman: PROGMAN,
+        def_view: DEF_VIEW,
+        worker_w: WORKER_W,
+        layout,
+    }
+}
+
+fn backend(mock: MockWin32) -> WindowsBackend<MockWin32> {
+    WindowsBackend::new(mock, false)
+}
+
+fn attach_with(mock: MockWin32, layout: Layout) -> (AttachOutcome, Vec<super::mock::Call>) {
+    let b = backend(mock);
+    let outcome = b.attach(&surface(), &tree(layout));
+    (outcome, b.ops().calls())
+}
+
+// ---- recovery decision table ----
+
+#[test]
+fn explorer_restart_always_resets() {
+    for layout in [Layout::Classic, RAISED, RAISED_WP, Layout::Unknown] {
+        for flag in [false, true] {
+            let e = ShellEvent::ExplorerRestart { new_pid: 2 };
+            assert_eq!(
+                decide_recovery(e, layout, flag),
+                RecoveryAction::ResetWallpaper
+            );
+        }
+    }
+}
+
+#[test]
+fn worker_w_destroyed_rows() {
+    use RecoveryAction::*;
+    let d = |l, f| decide_recovery(ShellEvent::WorkerWDestroyed, l, f);
+    assert_eq!(d(RAISED, false), PreserveAndReposition);
+    assert_eq!(d(RAISED_WP, true), ResetWallpaper);
+    assert_eq!(d(Layout::Classic, false), ResetWallpaper);
+    assert_eq!(d(Layout::Classic, true), ResetWallpaper);
+    assert_eq!(d(Layout::Unknown, false), ResetWallpaper);
+}
+
+#[test]
+fn display_change_is_delegated_to_core() {
+    for layout in [Layout::Classic, RAISED, RAISED_WP] {
+        for flag in [false, true] {
+            assert_eq!(
+                decide_recovery(ShellEvent::DisplayChange, layout, flag),
+                RecoveryAction::DelegateToCore
+            );
+        }
+    }
+}
+
+#[test]
+fn taskbar_created_is_ignored_unless_the_pid_changes() {
+    let m = MockWin32::raised();
+    m.explorer_pid.set(Some(7));
+    let mut tracker = ExplorerPidTracker::new(&m);
+    for flag in [false, true] {
+        for layout in [Layout::Classic, RAISED] {
+            assert_eq!(
+                tracker.on_taskbar_created(&m, layout, flag),
+                RecoveryAction::Ignore
+            );
+        }
+    }
+    m.explorer_pid.set(None);
+    assert_eq!(
+        tracker.on_taskbar_created(&m, RAISED, false),
+        RecoveryAction::Ignore
+    );
+    m.explorer_pid.set(Some(8));
+    assert_eq!(
+        tracker.on_taskbar_created(&m, RAISED, false),
+        RecoveryAction::ResetWallpaper
+    );
+    assert_eq!(
+        tracker.on_taskbar_created(&m, RAISED, false),
+        RecoveryAction::Ignore
+    );
+}
+
+#[test]
+fn worker_w_watch_fires_once_for_the_watched_window_only() {
+    let mut watch = WorkerWWatch::new(WORKER_W);
+    assert!(watch.on_object_destroyed(OTHER, 0).is_none());
+    assert!(watch.on_object_destroyed(WORKER_W, -4).is_none());
+    assert!(matches!(
+        watch.on_object_destroyed(WORKER_W, 0),
+        Some(ShellEvent::WorkerWDestroyed)
+    ));
+    assert!(watch.on_object_destroyed(WORKER_W, 0).is_none());
+}
+
+#[test]
+fn rebuild_retries_exactly_once_after_500ms() {
+    let m = MockWin32::raised();
+    m.progman_misses.set(1);
+    assert!(rebuild_shell_with_retry(&m, false).is_ok());
+    assert_eq!(m.calls().iter().filter(|c| **c == Sleep(500)).count(), 1);
+
+    let m = MockWin32::raised();
+    m.progman_misses.set(2);
+    assert_eq!(
+        rebuild_shell_with_retry(&m, false).unwrap_err(),
+        BackendError::Missing(ShellWindow::Progman)
+    );
+    assert_eq!(m.calls().iter().filter(|c| **c == Sleep(500)).count(), 1);
+}
+
+#[test]
+fn rebuild_does_not_sleep_when_discovery_succeeds() {
+    let m = MockWin32::raised();
+    rebuild_shell_with_retry(&m, false).unwrap();
+    assert!(!m.calls().contains(&Sleep(500)));
+}
+
+#[test]
+fn preserve_repositions_then_checks_z_order_without_reparenting() {
+    let mut m = MockWin32::raised();
+    m.descendants = vec![DEF_VIEW, SURFACE, WORKER_W];
+    let surfaces = [surface(), SurfaceHandle::from_raw(OTHER)];
+    let report = preserve_and_reposition(&m, &surfaces, false).unwrap();
+    assert!(report.failed.is_empty());
+    let calls: Vec<_> = m
+        .calls()
+        .into_iter()
+        .filter(|c| !matches!(c, Message(..)))
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            Pos(SURFACE, Window(DEF_VIEW), [0; 4], FLAGS),
+            Pos(OTHER, Window(DEF_VIEW), [0; 4], FLAGS),
+            EnumChildren(PROGMAN),
+        ]
+    );
+}
+
+#[test]
+fn preserve_reports_failed_surfaces() {
+    let mut m = MockWin32::raised();
+    m.fail_pos_of = Some(SURFACE);
+    let report = preserve_and_reposition(&m, &[surface()], false).unwrap();
+    assert_eq!(report.failed, vec![SURFACE]);
+}
+
+#[test]
+fn preserve_refuses_when_the_layout_changed() {
+    let m = MockWin32::classic();
+    assert_eq!(
+        preserve_and_reposition(&m, &[surface()], false).unwrap_err(),
+        BackendError::LayoutChanged(Layout::Classic)
+    );
+}
+
+// ---- layout selection ----
+
+#[test]
+fn attach_mode_follows_style_and_flag() {
+    let bit = WS_EX_NOREDIRECTIONBITMAP;
+    assert_eq!(select_attach_mode(0, false), AttachMode::Classic);
+    assert_eq!(select_attach_mode(0, true), AttachMode::Classic);
+    assert_eq!(
+        select_attach_mode(bit | 0x80, false),
+        AttachMode::RaisedChild
+    );
+    assert_eq!(
+        select_attach_mode(bit, true),
+        AttachMode::RaisedWorkerWParent
+    );
+    assert_eq!(mode_for_layout(Layout::Unknown), None);
+}
+
+#[test]
+fn detect_layout_reads_progman_style_without_mutating() {
+    let b = backend(MockWin32::classic());
+    assert_eq!(b.detect_layout(), Ok(Layout::Classic));
+    let b = WindowsBackend::new(MockWin32::raised(), true);
+    assert_eq!(b.detect_layout(), Ok(RAISED_WP));
+    assert!(b.ops().calls().is_empty());
+}
+
+#[test]
+fn unreadable_style_is_unknown() {
+    let mut m = MockWin32::raised();
+    m.fail_read_ex_style = true;
+    assert_eq!(backend(m).detect_layout(), Ok(Layout::Unknown));
+}
+
+// ---- discovery ----
+
+#[test]
+fn classic_discovery_sends_0x052c_and_finds_the_tree() {
+    let b = backend(MockWin32::classic());
+    let t = b.discover_shell().unwrap();
+    assert_eq!(
+        (t.progman, t.def_view, t.worker_w),
+        (PROGMAN, DEF_VIEW, WORKER_W)
+    );
+    assert_eq!(b.ops().calls()[0], Message(PROGMAN, 0x052C, 0xD, 0x1, 1000));
+}
+
+#[test]
+fn raised_discovery_replaces_classic_worker_w_with_progman_child() {
+    let mut m = MockWin32::raised();
+    m.windows.insert((None, Some(PROGMAN), "WorkerW"), OTHER);
+    assert_eq!(backend(m).discover_shell().unwrap().worker_w, WORKER_W);
+}
+
+fn assert_missing(m: MockWin32, which: ShellWindow) {
+    let (outcome, error) = backend(m).attach_to_current_shell(&surface());
+    assert_eq!(outcome, AttachOutcome::DiscoveryFailed);
+    assert_eq!(error, Some(BackendError::Missing(which)));
+}
+
+#[test]
+fn missing_progman_is_identified() {
+    let mut m = MockWin32::classic();
+    m.progman = None;
+    assert_missing(m, ShellWindow::Progman);
+}
+
+#[test]
+fn missing_def_view_is_identified() {
+    for mut m in [MockWin32::classic(), MockWin32::raised()] {
+        m.windows.retain(|k, _| k.2 != "SHELLDLL_DefView");
+        assert_missing(m, ShellWindow::DefView);
+    }
+}
+
+#[test]
+fn missing_worker_w_is_identified() {
+    for mut m in [MockWin32::classic(), MockWin32::raised()] {
+        m.windows.retain(|k, _| k.2 != "WorkerW");
+        assert_missing(m, ShellWindow::WorkerW);
+    }
+}
+
+#[test]
+fn empty_enumeration_fails_classic_discovery() {
+    let mut m = MockWin32::classic();
+    m.top_level.clear();
+    assert_missing(m, ShellWindow::DefView);
+}
+
+// ---- attach ordering ----
+
+#[test]
+fn raised_child_calls_are_in_exact_order() {
+    let (outcome, calls) = attach_with(MockWin32::raised(), RAISED);
+    assert_eq!(outcome, AttachOutcome::Attached);
+    assert_eq!(
+        calls,
+        vec![
+            SetLong(SURFACE, GWL_STYLE, WS_CHILD),
+            SetLong(SURFACE, GWL_EXSTYLE, WS_EX_LAYERED),
+            Layered(SURFACE, 0, 255, LWA_ALPHA),
+            SetParent(SURFACE, PROGMAN),
+            Pos(SURFACE, Window(DEF_VIEW), [0; 4], FLAGS),
+            EnumChildren(PROGMAN),
+        ]
+    );
+}
+
+#[test]
+fn style_bits_are_preserved_and_layered_is_not_added_twice() {
+    let m = MockWin32::raised();
+    m.longs
+        .borrow_mut()
+        .insert((SURFACE, GWL_STYLE), 0x1000_0000);
+    m.longs
+        .borrow_mut()
+        .insert((SURFACE, GWL_EXSTYLE), WS_EX_LAYERED as i32);
+    let (_, calls) = attach_with(m, RAISED);
+    assert_eq!(
+        calls[0],
+        SetLong(SURFACE, GWL_STYLE, 0x1000_0000 | WS_CHILD)
+    );
+    assert_eq!(calls[1], Layered(SURFACE, 0, 255, LWA_ALPHA));
+}
+
+#[test]
+fn classic_and_worker_w_parent_only_set_parent() {
+    for (m, layout) in [
+        (MockWin32::classic(), Layout::Classic),
+        (MockWin32::raised(), RAISED_WP),
+    ] {
+        let (outcome, calls) = attach_with(m, layout);
+        assert_eq!(outcome, AttachOutcome::Attached);
+        assert_eq!(calls, vec![SetParent(SURFACE, WORKER_W)]);
+    }
+}
+
+// ---- outcome classification ----
+
+#[test]
+fn zero_set_parent_fails_every_mode_and_stops_there() {
+    for layout in [Layout::Classic, RAISED, RAISED_WP] {
+        let mut m = MockWin32::raised();
+        m.fail_set_parent = true;
+        let (outcome, calls) = attach_with(m, layout);
+        assert_eq!(outcome, AttachOutcome::AttachFailed);
+        assert!(matches!(calls.last(), Some(SetParent(..))));
+    }
+}
+
+#[test]
+fn repaired_z_order_is_reported() {
+    let mut m = MockWin32::raised();
+    m.descendants = vec![WORKER_W, DEF_VIEW];
+    let (outcome, calls) = attach_with(m, RAISED);
+    assert_eq!(outcome, AttachOutcome::AttachedButZOrderWrong);
+    assert_eq!(calls.last(), Some(&Pos(WORKER_W, Bottom, [0; 4], FLAGS)));
+}
+
+#[test]
+fn failed_repair_is_still_parented_but_wrong() {
+    let mut m = MockWin32::raised();
+    m.descendants = vec![WORKER_W, DEF_VIEW];
+    m.fail_pos_of = Some(WORKER_W);
+    assert_eq!(
+        attach_with(m, RAISED).0,
+        AttachOutcome::AttachedButZOrderWrong
+    );
+}
+
+#[test]
+fn any_failed_mutation_in_raised_child_is_attach_failed() {
+    let mut cases: Vec<MockWin32> = (0..4).map(|_| MockWin32::raised()).collect();
+    cases[0].fail_set_long = Some(GWL_STYLE);
+    cases[1].fail_set_long = Some(GWL_EXSTYLE);
+    cases[2].fail_layered = true;
+    cases[3].fail_pos_of = Some(SURFACE);
+    for (i, m) in cases.into_iter().enumerate() {
+        let (outcome, calls) = attach_with(m, RAISED);
+        assert_eq!(outcome, AttachOutcome::AttachFailed, "case {i}");
+        if i < 3 {
+            assert!(
+                !calls.iter().any(|c| matches!(c, SetParent(..))),
+                "case {i}"
+            );
+        }
+    }
+}
+
+#[test]
+fn null_handles_never_reach_win32() {
+    let b = backend(MockWin32::raised());
+    let mut t = tree(Layout::Classic);
+    t.worker_w = Hwnd(0); // SetParent(x, NULL) would detach to the desktop.
+    assert_eq!(b.attach(&surface(), &t), AttachOutcome::DiscoveryFailed);
+    assert_eq!(
+        b.attach(&surface(), &tree(Layout::Unknown)),
+        AttachOutcome::DiscoveryFailed
+    );
+    let null = SurfaceHandle::from_raw(Hwnd(0));
+    assert_eq!(b.attach(&null, &tree(RAISED)), AttachOutcome::AttachFailed);
+    assert!(b.ops().calls().is_empty());
+}
+
+// ---- z-order verification ----
+
+fn z_calls(descendants: Vec<Hwnd>, layout: Layout) -> Vec<super::mock::Call> {
+    let mut m = MockWin32::raised();
+    m.descendants = descendants;
+    let b = backend(m);
+    b.ensure_worker_w_z_order(&tree(layout)).unwrap();
+    b.ops().calls()
+}
+
+#[test]
+fn z_order_repairs_only_when_worker_w_is_not_last() {
+    assert_eq!(
+        z_calls(vec![DEF_VIEW, WORKER_W], RAISED),
+        vec![EnumChildren(PROGMAN)]
+    );
+    for list in [vec![WORKER_W, DEF_VIEW], vec![]] {
+        assert_eq!(
+            z_calls(list, RAISED),
+            vec![EnumChildren(PROGMAN), Pos(WORKER_W, Bottom, [0; 4], FLAGS)]
+        );
+    }
+}
+
+#[test]
+fn z_order_counts_grandchildren_like_lively() {
+    // WorkerW is the bottom *direct* child, but its own child enumerates later.
+    assert_eq!(z_calls(vec![DEF_VIEW, WORKER_W, OTHER], RAISED).len(), 2);
+}
+
+#[test]
+fn z_order_is_skipped_outside_raised_child_layout() {
+    assert!(z_calls(vec![], Layout::Classic).is_empty());
+    assert!(z_calls(vec![], RAISED_WP).is_empty());
+}
+
+#[test]
+fn z_order_repair_failure_is_an_error() {
+    let mut m = MockWin32::raised();
+    m.descendants = vec![];
+    m.fail_pos_of = Some(WORKER_W);
+    assert_eq!(
+        backend(m).ensure_worker_w_z_order(&tree(RAISED)),
+        Err(BackendError::ZOrderRepairFailed(WORKER_W))
+    );
+}
