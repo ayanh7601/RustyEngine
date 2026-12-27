@@ -11,7 +11,7 @@ been linked or run on Windows.
 ## Attach modes
 
 | Mode | Selected when | Calls |
-|---|---|---|
+| --- | --- | --- |
 | Classic | Progman lacks `WS_EX_NOREDIRECTIONBITMAP` | `SetParent(WorkerW)` |
 | RaisedChild | style present, Progman has a WorkerW child | add `WS_CHILD` -> add `WS_EX_LAYERED` if missing -> alpha 255 -> `SetParent(Progman)` -> order after DefView -> z-order check |
 | RaisedWorkerWParent | style present, WorkerW is only a top-level sibling | `SetParent(WorkerW)` |
@@ -19,7 +19,7 @@ been linked or run on Windows.
 ## Recovery
 
 | Event | Action |
-|---|---|
+| --- | --- |
 | Explorer PID changed | `ResetWallpaper`: Explorer's windows are gone, so scenes are recreated |
 | WorkerW destroyed, raised child | `PreserveAndReposition`: surfaces are Progman children, not WorkerW children, so they are kept |
 | WorkerW destroyed, otherwise | `ResetWallpaper`: surfaces were parented to the destroyed WorkerW |
@@ -55,7 +55,7 @@ paths, PID comparison and the single 500 ms retry.
 
 ## Ambiguities and conflicts
 
-**Check these against Lively or a real machine first**
+### Check these against Lively or a real machine first
 
 1. **`IsWorkerWParent` is derived, and the rule is not verified Lively.** Neither
    source document defines it. Discovery sets `ShellTree::is_worker_w_parent` to
@@ -72,7 +72,7 @@ paths, PID comparison and the single 500 ms retry.
    the spec's "Rust implication" suggests a stricter child check. The DEBUG log
    shows whether this happens.
 
-**Contract gaps**
+## Contract gaps
 
 4. `decide_recovery` gets only `new_pid`, so it cannot detect an unchanged PID.
    `ExplorerPidTracker` does that and returns `Ignore`.
@@ -119,10 +119,47 @@ second case the surface is already parented to Progman.
 Tests encoding them: `zero_set_parent_fails_every_mode_and_stops_there` and
 `any_failed_mutation_in_raised_child_is_attach_failed`.
 
-## Unresolved / runtime-verification-needed
+## Runtime verification
 
-The source-level spec left both of these unresolved. Both are out of scope for
-this module, and no Lively parity is claimed for either.
+Verified on GitHub Actions `windows-latest` (Windows Server 2025, build 26100,
+image `windows-2025-vs2026`, runner 2.338.2) on 2026-12-27. Workflow:
+`.github/workflows/windows-live.yaml`.
+
+Result of `cargo test live_attach -- --ignored --nocapture`:
+
+- `layout: Raised` — Progman has `WS_EX_NOREDIRECTIONBITMAP` (observed
+  `ex_style = 0x200080`). Confirms layout detection is style-based.
+- `is_worker_w_parent: false` — WorkerW (0x30158) found as a Progman child.
+- `attach outcome: Attached` — the full raised-child sequence succeeded:
+  `WS_CHILD` → `WS_EX_LAYERED` (was absent) → `SetLayeredWindowAttributes(255)`
+  → `SetParent(Progman)` → `SetWindowPos` behind DefView → `EnsureWorkerWZOrder`
+  found WorkerW already last (no repair needed).
+- `surface ex-style: 0x80000` — `WS_EX_LAYERED` applied. Confirms the
+  manifest is embedded and `SetLayeredWindowAttributes` succeeded on a
+  `WS_CHILD` window.
+- `surface style: 0xc4000000` — `WS_CHILD | WS_POPUP | WS_CLIPSIBLINGS`.
+  `WS_POPUP` survived because `prepare_child` ORs `WS_CHILD` without clearing
+  `WS_POPUP`. This combination is documented-against but was tolerated by
+  the shell on this build.
+- `progman_descendant` enumeration showed 4 descendants: DefView, two
+  intermediate windows, and WorkerW last. The `EnumChildWindows`
+  last-descendant check passed.
+
+The three items previously listed as unresolved are now closed:
+
+- **Runtime HWND trees** — observed. DefView at 0x100dc, WorkerW at 0x30158,
+  two intermediate Progman children at 0x100de and 0x100e2.
+- **Raised-desktop attach** — `Attached`, no repair needed.
+- **Manifest for layered child windows** — confirmed working
+  (`SetLayeredWindowAttributes` succeeded on a `WS_CHILD` window).
+
+Still unresolved:
+
+- **GPU device loss** — out of scope for `DesktopBackend`; belongs to the
+  scene/render layer.
+- **Win10 / Win11 pre-24H2 classic path** — not exercised by `windows-latest`
+  (which is Win Server 2025). Classic path remains unit-tested only. A run
+  on a Win10 machine would close this.
 
 - **Runtime HWND trees on Win10 and Win11 24H2.** Source assumptions may not match
   runtime. `discovery.rs:log_tree` dumps handles, styles, ex-styles and Progman
