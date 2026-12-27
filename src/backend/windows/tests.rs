@@ -464,13 +464,112 @@ fn flag_is_rederived_after_the_tree_changes() {
     assert!(!after.is_worker_w_parent);
 }
 
-// Future runtime verification (not implemented; see README, "Unresolved"):
-//
-// #[cfg(windows)]
-// #[test]
-// #[ignore = "needs an interactive Windows desktop"]
-// fn log_live_shell_tree() {
-//     // Install a DEBUG tracing subscriber, create a window, then call
-//     // detect_layout, discover_shell and attach with `RealWin32`.
-//     // Compare the logged tree with Spy++.
-// }
+// ---- live desktop smoke test ----
+
+/// Runtime verification against a real shell (README, "Unresolved").
+/// Run: `cargo test live_attach -- --ignored --nocapture`
+/// Set `LIVE_ATTACH_HOLD_SECS` to keep the window alive for Spy++.
+#[cfg(windows)]
+mod live {
+    use super::super::{attach::attach, discovery, RealWin32, Win32Ops};
+    use crate::backend::{AttachOutcome, Hwnd, Layout, SurfaceHandle};
+    use ::windows::core::w;
+    use ::windows::Win32::Foundation::HWND;
+    use ::windows::Win32::UI::WindowsAndMessaging as wm;
+    use std::time::{Duration, Instant};
+
+    /// Destroys the window even if an assertion panics.
+    struct TestWindow(HWND);
+
+    impl TestWindow {
+        /// Never shown. Uses the built-in "Static" class, so nothing is registered.
+        fn create() -> Self {
+            // SAFETY: static strings; no parent, menu, instance or param.
+            let hwnd = unsafe {
+                wm::CreateWindowExW(
+                    wm::WINDOW_EX_STYLE(0),
+                    w!("Static"),
+                    w!("wallpaper-backend smoke test"),
+                    wm::WS_POPUP,
+                    0,
+                    0,
+                    64,
+                    64,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("CreateWindowExW");
+            Self(hwnd)
+        }
+
+        fn handle(&self) -> Hwnd {
+            Hwnd(self.0 .0 as isize)
+        }
+    }
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            // SAFETY: created by this thread and destroyed only here.
+            let _ = unsafe { wm::DestroyWindow(self.0) };
+        }
+    }
+
+    /// A parented window whose thread stops pumping can hang Explorer.
+    fn pump_for(duration: Duration) {
+        let end = Instant::now() + duration;
+        let mut msg = wm::MSG::default();
+        while Instant::now() < end {
+            // SAFETY: `msg` is valid for both calls.
+            while unsafe { wm::PeekMessageW(&mut msg, None, 0, 0, wm::PM_REMOVE) }.as_bool() {
+                unsafe { wm::DispatchMessageW(&msg) };
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a live Windows desktop; run with --ignored on Windows"]
+    fn live_attach_smoke_test() {
+        // Without a subscriber, the tree logged by `log_tree` is discarded.
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_test_writer()
+            .try_init();
+
+        let ops = RealWin32;
+        let layout = discovery::detect_layout(&ops).expect("detect_layout");
+        assert_ne!(layout, Layout::Unknown, "could not read Progman style");
+
+        let shell = discovery::discover_shell(&ops).expect("discover_shell");
+        println!("live shell tree: {shell:#x?}");
+
+        let window = TestWindow::create();
+        let surface = SurfaceHandle::from_raw(window.handle());
+        println!("test surface: {:#x?}", surface.hwnd());
+
+        let outcome = attach(&ops, &surface, &shell);
+        println!("attach outcome: {outcome:?}");
+        println!(
+            "surface style {:#x?}, ex-style {:#x?}",
+            ops.get_window_long(surface.hwnd(), super::GWL_STYLE),
+            ops.get_extended_style(surface.hwnd()),
+        );
+
+        let hold = std::env::var("LIVE_ATTACH_HOLD_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        pump_for(Duration::from_secs(hold));
+
+        assert!(
+            matches!(
+                outcome,
+                AttachOutcome::Attached | AttachOutcome::AttachedButZOrderWrong
+            ),
+            "attach returned {outcome:?}"
+        );
+    }
+}
