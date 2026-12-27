@@ -30,4 +30,8 @@ jobs:
 
       - name: Live attach test (ignored by default)
         shell: pwsh
-        run: cargo test live_attach -- --ignored --nocapture
+        run: cargo test -p wallpaper-backend live_attach -- --ignored --nocapture
+
+      - name: Host smoke test (attach, paint, pause evaluation)
+        shell: pwsh
+        run: cargo test -p wallpaper-host --test smoke -- --ignored --nocapture

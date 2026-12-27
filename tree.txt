@@ -1,0 +1,46 @@
+.
+├── .github
+│   └── workflows
+│       └── windows-live.yml
+├── .gitignore
+├── Cargo.lock
+├── Cargo.toml
+├── README.md
+├── tree.txt
+├── wallpaper-backend
+│   ├── Cargo.toml
+│   ├── README.md
+│   ├── app.manifest
+│   ├── build.rs
+│   └── src
+│       ├── backend
+│       │   ├── mod.rs
+│       │   ├── windows
+│       │   │   ├── attach.rs
+│       │   │   ├── discovery.rs
+│       │   │   ├── mock.rs
+│       │   │   ├── recovery.rs
+│       │   │   ├── tests.rs
+│       │   │   └── win32.rs
+│       │   └── windows.rs
+│       └── lib.rs
+├── wallpaper-host
+│   ├── Cargo.toml
+│   ├── app.manifest
+│   ├── build.rs
+│   ├── src
+│   │   ├── logic.rs
+│   │   ├── main.rs
+│   │   └── win.rs
+│   └── tests
+│       └── smoke.rs
+└── wallpaper-pause
+    ├── Cargo.toml
+    └── src
+        ├── adapter.rs
+        ├── evaluate.rs
+        ├── lib.rs
+        ├── tests.rs
+        └── types.rs
+
+12 directories, 32 files

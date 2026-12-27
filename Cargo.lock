@@ -235,6 +235,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "wallpaper-host"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "tracing-subscriber",
+ "wallpaper-backend",
+ "wallpaper-pause",
+ "windows",
+]
+
+[[package]]
+name = "wallpaper-pause"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "windows"
 version = "0.58.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
