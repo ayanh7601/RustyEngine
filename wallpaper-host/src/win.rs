@@ -1,10 +1,11 @@
-//! Window creation, placement, message pump and GDI painting.
+//! Window creation, placement, message pump, render loop and GDI fallback.
 
 use crate::logic::{self, Args};
 use std::time::{Duration, Instant};
 use wallpaper_backend::backend::windows::{RealWin32, WindowsBackend};
 use wallpaper_backend::backend::{AttachOutcome, Hwnd, SurfaceHandle};
 use wallpaper_pause::{adapter, evaluate, PauseConfig, Snapshot};
+use wallpaper_render::{RenderError, Renderer};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -16,6 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging as wm;
 
 const FRAME: Duration = Duration::from_millis(16);
 const EVALUATE_EVERY: Duration = Duration::from_millis(250);
+/// Consecutive failed frames (about a second) before giving up on wgpu.
+const MAX_RENDER_FAILURES: u32 = 60;
 const CLASS: PCWSTR = w!("RustyEngineWallpaper");
 
 // SAFETY (all blocks below): handles are owned by this thread or checked by the
@@ -161,6 +164,46 @@ fn fill(window: &Window, (width, height): (i32, i32), (r, g, b): (u8, u8, u8)) -
     }
 }
 
+/// Width and height of the window's client area.
+pub fn client_size(hwnd: HWND) -> (u32, u32) {
+    let mut area = RECT::default();
+    if unsafe { wm::GetClientRect(hwnd, &mut area) }.is_err() {
+        return (0, 0);
+    }
+    (area.right.max(0) as u32, area.bottom.max(0) as u32)
+}
+
+fn start_renderer(args: &Args, window: &Window) -> Option<Renderer> {
+    if args.no_wgpu {
+        tracing::info!("painting with GDI fallback (--no-wgpu)");
+        return None;
+    }
+    let (width, height) = client_size(window.0);
+    match Renderer::new(Hwnd(window.0 .0 as isize), width, height) {
+        Ok(renderer) => {
+            let format = renderer.format();
+            tracing::info!("wgpu surface configured: {format:?} {width}x{height}");
+            Some(renderer)
+        }
+        Err(err) => {
+            tracing::warn!("wgpu surface creation failed: {err}; falling back to GDI");
+            tracing::info!("painting with GDI fallback");
+            None
+        }
+    }
+}
+
+/// Render one frame, reconfiguring and retrying once if the surface is stale.
+fn render(renderer: &mut Renderer) -> Result<(), RenderError> {
+    match renderer.render_frame() {
+        Err(RenderError::SurfaceLost | RenderError::SurfaceOutdated) => {
+            renderer.reconfigure()?;
+            renderer.render_frame()
+        }
+        other => other,
+    }
+}
+
 /// What might have caused a pause, for `--debug`.
 fn log_candidates(snapshot: &Snapshot, display: &str) {
     let candidates = snapshot.windows.iter().filter(|w| {
@@ -200,6 +243,9 @@ pub fn run(args: &Args) -> Result<(), String> {
 
     let (monitor, bounds) = primary_display()?;
     let size = place(&window, bounds)?;
+    // Declared after `window`, so it is dropped before the window is destroyed.
+    let mut renderer = start_renderer(args, &window);
+    let mut failures = 0u32;
 
     let config = PauseConfig {
         battery_pause: true,
@@ -213,6 +259,7 @@ pub fn run(args: &Args) -> Result<(), String> {
         if args.run_for.is_some_and(|limit| started.elapsed() >= limit) {
             break;
         }
+        let frame_start = Instant::now();
         if last_eval.is_none_or(|at| at.elapsed() >= EVALUATE_EVERY) {
             let snapshot = adapter::collect_snapshot();
             let decision = evaluate(&snapshot, &config);
@@ -220,23 +267,53 @@ pub fn run(args: &Args) -> Result<(), String> {
             if paused != Some(now) {
                 tracing::info!("pause decision: paused={now} display={monitor}");
                 log_candidates(&snapshot, &monitor);
-                if now {
-                    fill(&window, size, (0, 0, 0));
-                }
                 paused = Some(now);
+            }
+            if let Some(renderer) = renderer.as_mut() {
+                let (width, height) = client_size(window.0);
+                if width > 0 && height > 0 && renderer.size() != (width, height) {
+                    renderer.resize(width, height);
+                }
             }
             last_eval = Some(Instant::now());
         }
-        if paused != Some(true) && fill(&window, size, logic::color(frames)) {
-            frames += 1;
+        // While paused the last frame stays on screen.
+        if paused != Some(true) {
+            match renderer.as_mut().map(render) {
+                None => {
+                    if fill(&window, size, logic::color(frames)) {
+                        frames += 1;
+                    }
+                }
+                Some(Ok(())) => {
+                    if frames == 0 {
+                        tracing::info!("wgpu presented its first frame");
+                    }
+                    frames += 1;
+                    failures = 0;
+                }
+                Some(Err(RenderError::Timeout)) => {}
+                Some(Err(error)) => {
+                    if failures == 0 {
+                        tracing::warn!("wgpu frame failed: {error}");
+                    }
+                    failures += 1;
+                    if matches!(error, RenderError::DeviceLost) || failures >= MAX_RENDER_FAILURES {
+                        tracing::warn!("giving up on wgpu: {error}; painting with GDI fallback");
+                        renderer = None;
+                    }
+                }
+            }
         }
-        std::thread::sleep(FRAME);
+        // Vsync may already have used up the frame time.
+        std::thread::sleep(FRAME.saturating_sub(frame_start.elapsed()));
     }
 
     // Explorer destroys child windows when it restarts. Recovery is not wired yet.
     if !window.exists() {
         return Err("wallpaper window was destroyed externally".into());
     }
-    tracing::info!("exiting after painting {frames} frames");
+    let painter = if renderer.is_some() { "wgpu" } else { "GDI" };
+    tracing::info!("exiting after painting {frames} frames ({painter})");
     Ok(())
 }

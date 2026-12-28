@@ -1,3 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["wallpaper-backend", "wallpaper-pause", "wallpaper-host"]
+members = [
+    "wallpaper-backend",
+    "wallpaper-pause",
+    "wallpaper-render",
+    "wallpaper-host",
+]
+
+[workspace.dependencies]
+tracing = "0.1"

@@ -4,12 +4,25 @@
 | --- | --- |
 | `wallpaper-backend` | Attaches a window to the Windows desktop (see its README) |
 | `wallpaper-pause` | `evaluate(Snapshot, PauseConfig)`, plus the Win32 snapshot adapter |
-| `wallpaper-host` | Binary: creates a window, attaches it, paints a cycling color, pauses |
+| `wallpaper-render` | Animated WGSL gradient through wgpu (DX12) |
+| `wallpaper-host` | Binary: creates a window, attaches it, renders, pauses |
 
 ```
 cargo test --workspace
 cargo run -p wallpaper-host -- --run-for-seconds 10 --debug   # Windows only
+cargo run -p wallpaper-host -- --no-wgpu                       # force GDI
 ```
+
+## Rendering
+
+If wgpu cannot set up on the window, the host logs why and cycles a GDI color
+instead. For swapchain failures the DX12 error is in the `wgpu_hal` ERROR line
+just above the warning. After a lost device, or 60 failed frames in a row, the
+host also drops to GDI. Once a DX12 swapchain has presented to a window, GDI
+output there may not be visible.
+
+"Configured" and "presented" in the log do not prove that pixels are visible on
+the desktop. Check that by eye.
 
 ## Current limits
 

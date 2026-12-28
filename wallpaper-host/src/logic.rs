@@ -8,6 +8,7 @@ use wallpaper_pause::PauseDecision;
 pub struct Args {
     pub run_for: Option<Duration>,
     pub debug: bool,
+    pub no_wgpu: bool,
 }
 
 impl Args {
@@ -16,6 +17,7 @@ impl Args {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--debug" => out.debug = true,
+                "--no-wgpu" => out.no_wgpu = true,
                 "--run-for-seconds" => {
                     let secs = args
                         .next()
