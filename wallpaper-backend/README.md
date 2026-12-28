@@ -13,7 +13,7 @@ been linked or run on Windows.
 | Mode | Selected when | Calls |
 | --- | --- | --- |
 | Classic | Progman lacks `WS_EX_NOREDIRECTIONBITMAP` | `SetParent(WorkerW)` |
-| RaisedChild | style present, Progman has a WorkerW child | add `WS_CHILD` -> add `WS_EX_LAYERED` if missing -> alpha 255 -> `SetParent(Progman)` -> order after DefView -> z-order check |
+| RaisedChild | style present, Progman has a WorkerW child | add `WS_CHILD` -> `SetParent(Progman)` -> order after DefView -> z-order check |
 | RaisedWorkerWParent | style present, WorkerW is only a top-level sibling | `SetParent(WorkerW)` |
 
 ## Recovery
@@ -83,12 +83,12 @@ paths, PID comparison and the single 500 ms retry.
    result. A successful repair maps to `AttachedButZOrderWrong`, a failed one to
    `AttachedButZOrderUnrepaired`.
 7. After a failed `SetParent`, styles already applied are not rolled back.
-8. A failed style or layering call also gives `AttachFailed`.
+8. A failed child-style or placement call also gives `AttachFailed`.
 
 **Spec silent**
 
-9. `WS_CHILD` is OR-ed into the existing style. Alpha is set even if the window
-   was already layered.
+9. `WS_CHILD` is OR-ed into the existing style. The raised-child path leaves
+   the extended style unchanged.
 10. `Layout::Unknown` means the extended style could not be read.
 11. The retry repeats all of discovery, including `0x052C`.
 12. Preserve path: no retry; z-order checked once after all surfaces; returns
@@ -104,72 +104,58 @@ paths, PID comparison and the single 500 ms retry.
 
 ## Divergences from Lively
 
-These two are deliberate, not oversights.
+These differences are deliberate, not oversights.
 
 - **`SetParent` failure:** `attach()` returns `AttachFailed` at once, without the
   follow-up `SetWindowPos`. In Lively, `TryAttachToDesktop` returns false but the
   per-screen/span caller still runs `SetWindowPos` (`WinDesktopCore.cs:517-575`).
 - **DefView ordering failure:** if `place_after_def_view` fails, `attach()` returns
   `AttachFailed` without going on to z-order verification.
+- **Raised child layering:** this host does not add `WS_EX_LAYERED` or set alpha
+  on the raised-child window. Lively does so for its Godot rendering path. The
+  wgpu host does not need layered-window composition, and the reported Win11
+  24H2 symptom is consistent with DWM placing layered child content over the
+  icon view. This is a mitigation based on that report; the post-show Z-order
+  diagnostic must still be checked on the affected machine.
 
-Rationale for both: fail fast, so no further changes are made to a half-attached
-surface and the failure is not masked. This does not roll anything back. In the
-second case the surface is already parented to Progman.
+The fail-fast rationale for the first two differences is to stop further
+changes to a half-attached surface and avoid masking the failure. This does not
+roll anything back. In the second case the surface is already parented to
+Progman.
 
-Tests encoding them: `zero_set_parent_fails_every_mode_and_stops_there` and
-`any_failed_mutation_in_raised_child_is_attach_failed`.
+The first two differences are covered by `zero_set_parent_fails_every_mode_and_stops_there`
+and `any_failed_mutation_in_raised_child_is_attach_failed`. The layering
+behavior is covered by `raised_child_calls_are_in_exact_order` and
+`raised_child_preserves_style_bits_and_does_not_change_extended_style`.
 
 ## Runtime verification
 
-Verified on GitHub Actions `windows-latest` (Windows Server 2025, build 26100,
-image `windows-2025-vs2026`, runner 2.338.2) on 2026-12-27. Workflow:
-`.github/workflows/windows-live.yaml`.
+An earlier run on GitHub Actions `windows-latest` (Windows Server 2025, build
+26100, image `windows-2025-vs2026`) observed a Raised layout and a successful
+raised-child attach. That run used the old `WS_EX_LAYERED` setup and did not
+snapshot Progman's direct sibling order after the host showed its window, so it
+does not verify the current mitigation. Workflow: `.github/workflows/windows-live.yml`.
 
-Result of `cargo test live_attach -- --ignored --nocapture`:
+The host smoke test `host_keeps_icons_above_wallpaper` now runs after attach,
+placement and `ShowWindow(SW_SHOWNA)`. It walks Progman's direct children with
+`GetWindow(GW_CHILD)` / `GetWindow(GW_HWNDNEXT)`, logs each role, HWND, previous
+and next sibling, then asserts the order is DefView, wallpaper, WorkerW. The
+diagnostic is emitted as `progman child z-order: ...` lines. The affected
+Windows 11 24H2 machine must run the smoke test to provide the final proof that
+the visible icon layer is above the wallpaper; CI's Windows Server shell may
+not reproduce the compositor behavior.
 
-- `layout: Raised` — Progman has `WS_EX_NOREDIRECTIONBITMAP` (observed
-  `ex_style = 0x200080`). Confirms layout detection is style-based.
-- `is_worker_w_parent: false` — WorkerW (0x30158) found as a Progman child.
-- `attach outcome: Attached` — the full raised-child sequence succeeded:
-  `WS_CHILD` → `WS_EX_LAYERED` (was absent) → `SetLayeredWindowAttributes(255)`
-  → `SetParent(Progman)` → `SetWindowPos` behind DefView → `EnsureWorkerWZOrder`
-  found WorkerW already last (no repair needed).
-- `surface ex-style: 0x80000` — `WS_EX_LAYERED` applied. Confirms the
-  manifest is embedded and `SetLayeredWindowAttributes` succeeded on a
-  `WS_CHILD` window.
-- `surface style: 0xc4000000` — `WS_CHILD | WS_POPUP | WS_CLIPSIBLINGS`.
-  `WS_POPUP` survived because `prepare_child` ORs `WS_CHILD` without clearing
-  `WS_POPUP`. This combination is documented-against but was tolerated by
-  the shell on this build.
-- `progman_descendant` enumeration showed 4 descendants: DefView, two
-  intermediate windows, and WorkerW last. The `EnumChildWindows`
-  last-descendant check passed.
-
-The three items previously listed as unresolved are now closed:
-
-- **Runtime HWND trees** — observed. DefView at 0x100dc, WorkerW at 0x30158,
-  two intermediate Progman children at 0x100de and 0x100e2.
-- **Raised-desktop attach** — `Attached`, no repair needed.
-- **Manifest for layered child windows** — confirmed working
-  (`SetLayeredWindowAttributes` succeeded on a `WS_CHILD` window).
+The backend's live test still reports the discovered shell tree and resulting
+surface styles. On the current raised-child path, the host window's extended
+style is left unchanged by the backend. Classic and `RaisedWorkerWParent`
+attachment paths are unchanged.
 
 Still unresolved:
 
 - **GPU device loss** — out of scope for `DesktopBackend`; belongs to the
   scene/render layer.
-- **Win10 / Win11 pre-24H2 classic path** — not exercised by `windows-latest`
-  (which is Win Server 2025). Classic path remains unit-tested only. A run
-  on a Win10 machine would close this.
-
-- **Runtime HWND trees on Win10 and Win11 24H2.** Source assumptions may not match
-  runtime. `discovery.rs:log_tree` dumps handles, styles, ex-styles and Progman
-  descendants at DEBUG (only after successful discovery). A future Windows
-  integration test, gated `#[ignore]`, should create a window, call
-  `detect_layout` / `discover_shell` / `attach`, and log the tree for comparison
-  with Spy++. A commented placeholder is at the end of `tests.rs`.
-- **GPU device loss.** Not applicable to `DesktopBackend`, which has no GPU
-  surface. Recovery belongs to the scene/render layer. Lively's own behavior is
-  unresolved from source.
+- **Win10 / Win11 pre-24H2 classic path** — not exercised by `windows-latest`.
+  Classic attachment remains unit-tested only.
 
 ## Out of scope
 

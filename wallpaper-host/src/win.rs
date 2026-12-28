@@ -3,7 +3,9 @@
 use crate::logic::{self, Args};
 use std::time::{Duration, Instant};
 use wallpaper_backend::backend::windows::{RealWin32, WindowsBackend};
-use wallpaper_backend::backend::{AttachOutcome, Hwnd, SurfaceHandle};
+use wallpaper_backend::backend::{
+    AttachOutcome, DesktopBackend, Hwnd, Layout, ShellTree, SurfaceHandle,
+};
 use wallpaper_pause::{adapter, evaluate, PauseConfig, Snapshot};
 use wallpaper_render::{builtin_gradient, load_scene_package, RenderError, Renderer};
 use windows::core::{w, PCWSTR};
@@ -130,6 +132,41 @@ fn place(window: &Window, bounds: RECT) -> Result<(i32, i32), String> {
     Ok((width, height))
 }
 
+/// Logs Progman's direct children from top to bottom after the host window is
+/// positioned and shown. `GW_HWNDPREV` and `GW_HWNDNEXT` expose each sibling's
+/// immediate neighbors in the same Z-order.
+fn log_progman_z_order(shell: &ShellTree, wallpaper: Hwnd) {
+    if shell.layout != Layout::Raised || shell.is_worker_w_parent {
+        return;
+    }
+
+    let progman = HWND(shell.progman.0 as *mut _);
+    let mut child = unsafe { wm::GetWindow(progman, wm::GW_CHILD) }.unwrap_or_default();
+    let mut index = 0usize;
+    while !child.0.is_null() {
+        let handle = Hwnd(child.0 as isize);
+        let previous = unsafe { wm::GetWindow(child, wm::GW_HWNDPREV) }.unwrap_or_default();
+        let next = unsafe { wm::GetWindow(child, wm::GW_HWNDNEXT) }.unwrap_or_default();
+        let role = if handle == shell.def_view {
+            "def_view"
+        } else if handle == wallpaper {
+            "wallpaper"
+        } else if handle == shell.worker_w {
+            "worker_w"
+        } else {
+            "other"
+        };
+        tracing::info!(
+            "progman child z-order: index={index} role={role} hwnd={:#x} prev={:#x} next={:#x}",
+            child.0 as usize,
+            previous.0 as usize,
+            next.0 as usize,
+        );
+        child = next;
+        index += 1;
+    }
+}
+
 /// Returns false once WM_QUIT arrives.
 fn pump_messages() -> bool {
     let mut msg = wm::MSG::default();
@@ -244,7 +281,14 @@ pub fn run(args: &Args) -> Result<(), String> {
 
     let backend = WindowsBackend::new(RealWin32);
     let surface = SurfaceHandle::from_raw(Hwnd(window.0 .0 as isize));
-    let (outcome, error) = backend.attach_to_current_shell(&surface);
+    let shell = match backend.discover_shell() {
+        Ok(shell) => shell,
+        Err(error) => {
+            tracing::warn!(%error, "cannot attach wallpaper");
+            return Err(format!("could not attach: {error}"));
+        }
+    };
+    let outcome = backend.attach(&surface, &shell);
     tracing::info!("attach outcome: {outcome:?}");
     match outcome {
         AttachOutcome::Attached | AttachOutcome::AttachedButZOrderWrong => {}
@@ -252,15 +296,13 @@ pub fn run(args: &Args) -> Result<(), String> {
             tracing::warn!("desktop icons may be hidden: z-order not repaired");
         }
         AttachOutcome::AttachFailed | AttachOutcome::DiscoveryFailed => {
-            return Err(match error {
-                Some(error) => format!("could not attach: {error}"),
-                None => "could not attach".into(),
-            });
+            return Err("could not attach".into());
         }
     }
 
     let (monitor, bounds) = primary_display()?;
     let size = place(&window, bounds)?;
+    log_progman_z_order(&shell, surface.hwnd());
     // Declared after `window`, so it is dropped before the window is destroyed.
     let mut renderer = start_renderer(args, &window);
     let mut failures = 0u32;

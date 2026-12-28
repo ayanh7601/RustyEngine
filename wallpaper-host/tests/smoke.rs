@@ -29,6 +29,29 @@ fn run_host(extra: &[&str]) -> String {
     log
 }
 
+fn assert_icons_above_wallpaper(log: &str) {
+    let order: Vec<&str> = log
+        .lines()
+        .filter_map(|line| {
+            line.split_once("progman child z-order:")
+                .map(|(_, rest)| rest)
+        })
+        .collect();
+    let position = |role: &str| {
+        order
+            .iter()
+            .position(|line| line.contains(&format!("role={role} ")))
+            .unwrap_or_else(|| panic!("missing {role} in Progman Z-order snapshot:\n{log}"))
+    };
+    let def_view = position("def_view");
+    let wallpaper = position("wallpaper");
+    let worker_w = position("worker_w");
+    assert!(
+        def_view < wallpaper && wallpaper < worker_w,
+        "expected DefView above wallpaper above WorkerW; snapshot: {order:?}"
+    );
+}
+
 #[test]
 #[ignore = "requires a live Windows desktop; run with --ignored on Windows"]
 fn host_paints_with_gdi() {
@@ -44,6 +67,13 @@ fn host_tries_wgpu_and_survives_either_way() {
     assert!(
         log.contains("wgpu surface configured") || log.contains("wgpu surface creation failed")
     );
+}
+
+#[test]
+#[ignore = "requires a live Windows desktop; run with --ignored on Windows"]
+fn host_keeps_icons_above_wallpaper() {
+    let log = run_host(&[]);
+    assert_icons_above_wallpaper(&log);
 }
 
 #[test]

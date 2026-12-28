@@ -278,8 +278,6 @@ fn raised_child_calls_are_in_exact_order() {
         calls,
         vec![
             SetLong(SURFACE, GWL_STYLE, WS_CHILD),
-            SetLong(SURFACE, GWL_EXSTYLE, WS_EX_LAYERED),
-            Layered(SURFACE, 0, 255, LWA_ALPHA),
             SetParent(SURFACE, PROGMAN),
             Pos(SURFACE, Window(DEF_VIEW), [0; 4], FLAGS),
             EnumChildren(PROGMAN),
@@ -288,20 +286,23 @@ fn raised_child_calls_are_in_exact_order() {
 }
 
 #[test]
-fn style_bits_are_preserved_and_layered_is_not_added_twice() {
+fn raised_child_preserves_style_bits_and_does_not_change_extended_style() {
     let m = MockWin32::raised();
     m.longs
         .borrow_mut()
         .insert((SURFACE, GWL_STYLE), 0x1000_0000);
     m.longs
         .borrow_mut()
-        .insert((SURFACE, GWL_EXSTYLE), WS_EX_LAYERED as i32);
+        .insert((SURFACE, GWL_EXSTYLE), 0x0000_0080);
     let (_, calls) = attach_with(m, RAISED);
     assert_eq!(
         calls[0],
         SetLong(SURFACE, GWL_STYLE, 0x1000_0000 | WS_CHILD)
     );
-    assert_eq!(calls[1], Layered(SURFACE, 0, 255, LWA_ALPHA));
+    assert_eq!(calls.len(), 4);
+    assert!(!calls
+        .iter()
+        .any(|call| matches!(call, SetLong(_, GWL_EXSTYLE, _) | Layered(..))));
 }
 
 #[test]
@@ -351,15 +352,13 @@ fn failed_repair_is_still_parented_but_wrong() {
 
 #[test]
 fn any_failed_mutation_in_raised_child_is_attach_failed() {
-    let mut cases: Vec<MockWin32> = (0..4).map(|_| MockWin32::raised()).collect();
+    let mut cases: Vec<MockWin32> = (0..2).map(|_| MockWin32::raised()).collect();
     cases[0].fail_set_long = Some(GWL_STYLE);
-    cases[1].fail_set_long = Some(GWL_EXSTYLE);
-    cases[2].fail_layered = true;
-    cases[3].fail_pos_of = Some(SURFACE);
+    cases[1].fail_pos_of = Some(SURFACE);
     for (i, m) in cases.into_iter().enumerate() {
         let (outcome, calls) = attach_with(m, RAISED);
         assert_eq!(outcome, AttachOutcome::AttachFailed, "case {i}");
-        if i < 3 {
+        if i == 0 {
             assert!(
                 !calls.iter().any(|c| matches!(c, SetParent(..))),
                 "case {i}"

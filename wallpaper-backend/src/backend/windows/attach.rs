@@ -73,17 +73,12 @@ pub fn ensure_z_order<O: Win32Ops + ?Sized>(
     }
 }
 
-/// Pre-parent styling, raised-child only (WinDesktopCore.cs:1046-1054,
-/// WindowUtil.cs:300-318). Godot fails if layering is applied after parenting.
+/// Pre-parent styling, raised-child only. The Rust host uses wgpu and does not
+/// need the layered-child setup Lively applies for Godot compatibility.
 fn prepare_child<O: Win32Ops + ?Sized>(ops: &O, hwnd: Hwnd) -> Option<()> {
     let style = ops.get_window_long(hwnd, GWL_STYLE)? as u32;
     ops.set_window_long(hwnd, GWL_STYLE, (style | WS_CHILD) as i32)?;
-    let ex = ops.get_window_long(hwnd, GWL_EXSTYLE)? as u32;
-    if ex & WS_EX_LAYERED == 0 {
-        ops.set_window_long(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED) as i32)?;
-    }
-    ops.set_layered_window_attributes(hwnd, 0, 255, LWA_ALPHA)
-        .then_some(())
+    Some(())
 }
 
 pub fn attach<O: Win32Ops + ?Sized>(
