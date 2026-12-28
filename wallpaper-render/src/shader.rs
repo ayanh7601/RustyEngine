@@ -1,15 +1,14 @@
 //! Gradient pipeline and its uniform buffer.
 
-/// Mirrors `Uniforms` in `gradient.wgsl`. WGSL aligns `vec3` to 16 bytes, so
-/// the struct is 32 bytes, not 16.
+/// Mirrors the four scalar members of `Uniforms` in `gradient.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct Uniforms {
     time: f32,
-    _align: [f32; 3],
-    _pad: [f32; 3],
-    _end: f32,
+    speed: f32,
+    hue: f32,
+    _pad: f32,
 }
 
 #[cfg(windows)]
@@ -18,6 +17,7 @@ pub use pipeline::GradientPipeline;
 #[cfg(windows)]
 mod pipeline {
     use super::Uniforms;
+    use crate::scene::{validate_shader, SceneError};
 
     pub struct GradientPipeline {
         pipeline: wgpu::RenderPipeline,
@@ -26,10 +26,15 @@ mod pipeline {
     }
 
     impl GradientPipeline {
-        pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        pub fn new(
+            device: &wgpu::Device,
+            format: wgpu::TextureFormat,
+            shader_source: &str,
+        ) -> Result<Self, SceneError> {
+            validate_shader(shader_source)?;
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("gradient"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("gradient.wgsl").into()),
+                label: Some("scene"),
+                source: wgpu::ShaderSource::Wgsl(shader_source.into()),
             });
             let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("uniforms"),
@@ -86,17 +91,19 @@ mod pipeline {
                 multiview: None,
                 cache: None,
             });
-            Self {
+            Ok(Self {
                 pipeline,
                 uniforms,
                 bind_group,
-            }
+            })
         }
 
-        pub fn update(&self, queue: &wgpu::Queue, time: f32) {
+        pub fn update(&self, queue: &wgpu::Queue, time: f32, speed: f32, hue: f32) {
             let data = Uniforms {
                 time,
-                ..bytemuck::Zeroable::zeroed()
+                speed,
+                hue,
+                _pad: 0.0,
             };
             queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&data));
         }
@@ -144,6 +151,7 @@ mod tests {
                 }
                 _ => None,
             });
+        assert_eq!(std::mem::size_of::<Uniforms>(), 16);
         assert_eq!(span, Some(std::mem::size_of::<Uniforms>() as u32));
     }
 }

@@ -1,6 +1,7 @@
 //! Platform-independent parts of the host.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use std::path::PathBuf;
 use std::time::Duration;
 use wallpaper_pause::PauseDecision;
 
@@ -9,6 +10,7 @@ pub struct Args {
     pub run_for: Option<Duration>,
     pub debug: bool,
     pub no_wgpu: bool,
+    pub scene: Option<PathBuf>,
 }
 
 impl Args {
@@ -18,6 +20,13 @@ impl Args {
             match arg.as_str() {
                 "--debug" => out.debug = true,
                 "--no-wgpu" => out.no_wgpu = true,
+                "--scene" => {
+                    let path = args.next().ok_or("--scene needs a directory path")?;
+                    if path.starts_with("--") {
+                        return Err("--scene needs a directory path".into());
+                    }
+                    out.scene = Some(PathBuf::from(path));
+                }
                 "--run-for-seconds" => {
                     let secs = args
                         .next()
@@ -68,6 +77,11 @@ mod tests {
         let args = parse(&["--run-for-seconds", "3", "--debug"]).unwrap();
         assert_eq!(args.run_for, Some(Duration::from_secs(3)));
         assert!(args.debug);
+        let args = parse(&["--scene", "scenes/aurora", "--no-wgpu"]).unwrap();
+        assert_eq!(args.scene, Some(PathBuf::from("scenes/aurora")));
+        assert!(args.no_wgpu);
+        assert!(parse(&["--scene"]).is_err());
+        assert!(parse(&["--scene", "--no-wgpu"]).is_err());
         assert!(parse(&["--run-for-seconds"]).is_err());
         assert!(parse(&["--nope"]).is_err());
     }

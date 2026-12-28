@@ -15,8 +15,12 @@ fn run_host(extra: &[&str]) -> String {
         .args(extra)
         .output()
         .expect("could not start wallpaper-host");
-    let log = String::from_utf8_lossy(&out.stdout).into_owned();
-    println!("{log}{}", String::from_utf8_lossy(&out.stderr));
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    println!("{log}");
 
     assert!(out.status.success(), "host exited with {}", out.status);
     assert!(log.contains("attach outcome: Attached"));
@@ -37,6 +41,28 @@ fn host_paints_with_gdi() {
 #[ignore = "requires a live Windows desktop; run with --ignored on Windows"]
 fn host_tries_wgpu_and_survives_either_way() {
     let log = run_host(&[]);
+    assert!(
+        log.contains("wgpu surface configured") || log.contains("wgpu surface creation failed")
+    );
+}
+
+#[test]
+#[ignore = "requires a live Windows desktop; run with --ignored on Windows"]
+fn host_loads_scene_package() {
+    let scene = concat!(env!("CARGO_MANIFEST_DIR"), "/../scenes/aurora");
+    let log = run_host(&["--scene", scene]);
+    assert!(log.contains("scene loaded: name=Aurora"));
+    assert!(
+        log.contains("wgpu surface configured") || log.contains("wgpu surface creation failed")
+    );
+}
+
+#[test]
+#[ignore = "requires a live Windows desktop; run with --ignored on Windows"]
+fn host_falls_back_on_bad_scene() {
+    let log = run_host(&["--scene", "/nonexistent"]);
+    assert!(log.contains("scene load failed:"));
+    assert!(log.contains("using built-in gradient"));
     assert!(
         log.contains("wgpu surface configured") || log.contains("wgpu surface creation failed")
     );

@@ -1,0 +1,7 @@
+[scene]
+name = "Aurora"
+type = "shader"
+
+[params]
+speed = 0.5
+hue = 300.0

@@ -3,7 +3,10 @@
 //! Everything that touches wgpu or Win32 is Windows-only. Other platforms get
 //! just the uniform layout, so the workspace still builds and tests there.
 
+pub mod scene;
 mod shader;
+
+pub use scene::{builtin_gradient, load_scene_package, SceneError, ScenePackage};
 
 #[cfg(windows)]
 mod device;

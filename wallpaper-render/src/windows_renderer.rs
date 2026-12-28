@@ -1,4 +1,5 @@
 use crate::device::{self, Gpu};
+use crate::scene::{SceneError, ScenePackage};
 use crate::shader::GradientPipeline;
 use crate::surface::{self, RenderSurface};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -8,6 +9,8 @@ use wallpaper_backend::backend::Hwnd;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RenderError {
+    #[error(transparent)]
+    Scene(#[from] SceneError),
     #[error("no suitable GPU adapter")]
     AdapterUnavailable,
     #[error("device request failed: {reason}")]
@@ -34,10 +37,17 @@ pub struct Renderer {
     pipeline: GradientPipeline,
     gpu: Gpu,
     start: Instant,
+    speed: f32,
+    hue: f32,
 }
 
 impl Renderer {
-    pub fn new(hwnd: Hwnd, width: u32, height: u32) -> Result<Self, RenderError> {
+    pub fn new(
+        hwnd: Hwnd,
+        width: u32,
+        height: u32,
+        scene: &ScenePackage,
+    ) -> Result<Self, RenderError> {
         // Any wgpu panic during setup becomes an error, so the host can fall back.
         catch_unwind(|| {
             let instance = device::create_instance();
@@ -50,7 +60,8 @@ impl Renderer {
                 width,
                 height,
             )?;
-            let pipeline = GradientPipeline::new(&gpu.device, surface.current_format());
+            let pipeline =
+                GradientPipeline::new(&gpu.device, surface.current_format(), &scene.shader_source)?;
             if gpu.failed.load(Ordering::SeqCst) {
                 return Err(RenderError::SurfaceCreation {
                     reason: "wgpu reported an error while building the pipeline".into(),
@@ -61,6 +72,8 @@ impl Renderer {
                 pipeline,
                 gpu,
                 start: Instant::now(),
+                speed: scene.speed,
+                hue: scene.hue,
             })
         })
         .unwrap_or_else(|panic| {
@@ -116,8 +129,12 @@ impl Renderer {
             })?;
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        self.pipeline
-            .update(&self.gpu.queue, self.start.elapsed().as_secs_f32());
+        self.pipeline.update(
+            &self.gpu.queue,
+            self.start.elapsed().as_secs_f32(),
+            self.speed,
+            self.hue,
+        );
         self.pipeline.render(&mut encoder, &view);
         self.gpu.queue.submit([encoder.finish()]);
         frame.present();

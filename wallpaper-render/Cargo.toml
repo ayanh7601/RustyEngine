@@ -5,18 +5,19 @@ edition = "2021"
 
 [dependencies]
 bytemuck = { version = "1", features = ["derive"] }
+naga = { version = "22", features = ["wgsl-in"] }
+thiserror = "2"
+toml = "0.8"
+tracing = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-tracing = { workspace = true }
 wallpaper-backend = { path = "../wallpaper-backend" }
 wgpu = "22"
 raw-window-handle = "0.6"
 pollster = "0.3"
-thiserror = "2"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]
-naga = { version = "22", features = ["wgsl-in"] }

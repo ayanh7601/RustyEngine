@@ -35,3 +35,13 @@ jobs:
       - name: Host smoke test (attach, paint, pause evaluation)
         shell: pwsh
         run: cargo test -p wallpaper-host --test smoke -- --ignored --nocapture
+
+      - name: Build release
+        run: cargo build --release --workspace
+
+      - name: Upload wallpaper-host.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: wallpaper-host-windows
+          path: target/release/wallpaper-host.exe
+          if-no-files-found: error

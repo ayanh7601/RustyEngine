@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use wallpaper_backend::backend::windows::{RealWin32, WindowsBackend};
 use wallpaper_backend::backend::{AttachOutcome, Hwnd, SurfaceHandle};
 use wallpaper_pause::{adapter, evaluate, PauseConfig, Snapshot};
-use wallpaper_render::{RenderError, Renderer};
+use wallpaper_render::{builtin_gradient, load_scene_package, RenderError, Renderer};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -178,8 +178,26 @@ fn start_renderer(args: &Args, window: &Window) -> Option<Renderer> {
         tracing::info!("painting with GDI fallback (--no-wgpu)");
         return None;
     }
+    let scene = match args.scene.as_deref() {
+        Some(path) => match load_scene_package(path) {
+            Ok(scene) => {
+                tracing::info!(
+                    "scene loaded: name={} speed={} hue={}",
+                    scene.name,
+                    scene.speed,
+                    scene.hue
+                );
+                scene
+            }
+            Err(error) => {
+                tracing::warn!("scene load failed: {error}; using built-in gradient");
+                builtin_gradient()
+            }
+        },
+        None => builtin_gradient(),
+    };
     let (width, height) = client_size(window.0);
-    match Renderer::new(Hwnd(window.0 .0 as isize), width, height) {
+    match Renderer::new(Hwnd(window.0 .0 as isize), width, height, &scene) {
         Ok(renderer) => {
             let format = renderer.format();
             tracing::info!("wgpu surface configured: {format:?} {width}x{height}");
