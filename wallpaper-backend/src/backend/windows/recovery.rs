@@ -6,7 +6,7 @@
 //! for `EVENT_OBJECT_DESTROY` and feed it to [`WorkerWWatch`]. Core owns the
 //! snapshot / close / recreate steps of a reset.
 
-use super::attach::{ensure_z_order, place_after_def_view};
+use super::attach::{ensure_z_order, place_above_worker_w};
 use super::discovery::discover_shell;
 use super::{BackendError, Win32Ops};
 use crate::backend::{Hwnd, Layout, ShellTree, SurfaceHandle};
@@ -131,8 +131,8 @@ pub struct PreserveReport {
     pub failed: Vec<Hwnd>,
 }
 
-/// Raised-child recovery: keep the existing windows, reorder them behind the
-/// new DefView, then re-check WorkerW (WinDesktopCore.cs:249-279).
+/// Raised-child recovery: keep the existing windows, reorder them above the
+/// new WorkerW, then re-check WorkerW (WinDesktopCore.cs:249-279).
 pub fn preserve_and_reposition<O: Win32Ops + ?Sized>(
     ops: &O,
     surfaces: &[SurfaceHandle],
@@ -144,7 +144,7 @@ pub fn preserve_and_reposition<O: Win32Ops + ?Sized>(
     let failed = surfaces
         .iter()
         .map(SurfaceHandle::hwnd)
-        .filter(|&h| h.is_null() || !place_after_def_view(ops, h, shell.def_view))
+        .filter(|&h| h.is_null() || !place_above_worker_w(ops, h, shell.worker_w))
         .collect();
     ensure_z_order(ops, &shell)?;
     Ok(PreserveReport { shell, failed })

@@ -40,13 +40,13 @@ pub fn select_attach_mode(progman_ex_style: u32, is_worker_w_parent: bool) -> At
     }
 }
 
-/// Move `hwnd` directly behind DefView (WinDesktopCore.cs:1056-1067).
-pub(super) fn place_after_def_view<O: Win32Ops + ?Sized>(
+/// Move `hwnd` directly above WorkerW, below DefView in the raised desktop.
+pub(super) fn place_above_worker_w<O: Win32Ops + ?Sized>(
     ops: &O,
     hwnd: Hwnd,
-    def_view: Hwnd,
+    worker_w: Hwnd,
 ) -> bool {
-    ops.set_window_pos(hwnd, HwndInsertAfter::Window(def_view), 0, 0, 0, 0, Z_FLAGS)
+    ops.set_window_pos(hwnd, HwndInsertAfter::Window(worker_w), 0, 0, 0, 0, Z_FLAGS)
 }
 
 /// WinDesktopCore.cs:1078-1098 and WindowUtil.cs:199-210.
@@ -118,11 +118,8 @@ pub fn attach<O: Win32Ops + ?Sized>(
         return AttachOutcome::AttachFailed;
     }
 
-    if mode == AttachMode::RaisedChild && !place_after_def_view(ops, hwnd, shell.def_view) {
-        tracing::warn!(
-            ?hwnd,
-            "parented, but could not order surface behind DefView"
-        );
+    if mode == AttachMode::RaisedChild && !place_above_worker_w(ops, hwnd, shell.worker_w) {
+        tracing::warn!(?hwnd, "parented, but could not order surface above WorkerW");
         return AttachOutcome::AttachFailed;
     }
 

@@ -13,7 +13,7 @@ been linked or run on Windows.
 | Mode | Selected when | Calls |
 | --- | --- | --- |
 | Classic | Progman lacks `WS_EX_NOREDIRECTIONBITMAP` | `SetParent(WorkerW)` |
-| RaisedChild | style present, Progman has a WorkerW child | add `WS_CHILD` -> `SetParent(Progman)` -> order after DefView -> z-order check |
+| RaisedChild | style present, Progman has a WorkerW child | add `WS_CHILD` -> `SetParent(Progman)` -> insert above WorkerW -> z-order check |
 | RaisedWorkerWParent | style present, WorkerW is only a top-level sibling | `SetParent(WorkerW)` |
 
 ## Recovery
@@ -109,14 +109,17 @@ These differences are deliberate, not oversights.
 - **`SetParent` failure:** `attach()` returns `AttachFailed` at once, without the
   follow-up `SetWindowPos`. In Lively, `TryAttachToDesktop` returns false but the
   per-screen/span caller still runs `SetWindowPos` (`WinDesktopCore.cs:517-575`).
-- **DefView ordering failure:** if `place_after_def_view` fails, `attach()` returns
-  `AttachFailed` without going on to z-order verification.
+- **Raised-child ordering:** the CI snapshot showed that inserting after
+  DefView left the wallpaper above DefView on the raised desktop. The host now
+  inserts after WorkerW, expecting the visible order DefView → wallpaper →
+  WorkerW. This intentionally diverges from Lively's DefView insert-after call.
+  Confirmation from the updated CI smoke test is pending.
 - **Raised child layering:** this host does not add `WS_EX_LAYERED` or set alpha
-  on the raised-child window. Lively does so for its Godot rendering path. The
-  wgpu host does not need layered-window composition, and the reported Win11
-  24H2 symptom is consistent with DWM placing layered child content over the
-  icon view. This is a mitigation based on that report; the post-show Z-order
-  diagnostic must still be checked on the affected machine.
+  on the raised-child window. Lively does so for its Godot rendering path; the
+  wgpu host does not need layered-window composition. The earlier layering
+  hypothesis did not explain the failing Z-order snapshot, so this remains a
+  deliberate host-specific difference rather than the fix for the observed
+  ordering failure.
 
 The fail-fast rationale for the first two differences is to stop further
 changes to a half-attached surface and avoid masking the failure. This does not
@@ -132,18 +135,17 @@ behavior is covered by `raised_child_calls_are_in_exact_order` and
 
 An earlier run on GitHub Actions `windows-latest` (Windows Server 2025, build
 26100, image `windows-2025-vs2026`) observed a Raised layout and a successful
-raised-child attach. That run used the old `WS_EX_LAYERED` setup and did not
-snapshot Progman's direct sibling order after the host showed its window, so it
-does not verify the current mitigation. Workflow: `.github/workflows/windows-live.yml`.
+raised-child attach. The latest failing `host_keeps_icons_above_wallpaper`
+snapshot showed wallpaper at index 0, DefView at index 1, and WorkerW at index
+2. Workflow: `.github/workflows/windows-live.yml`.
 
-The host smoke test `host_keeps_icons_above_wallpaper` now runs after attach,
+The host smoke test `host_keeps_icons_above_wallpaper` runs after attach,
 placement and `ShowWindow(SW_SHOWNA)`. It walks Progman's direct children with
 `GetWindow(GW_CHILD)` / `GetWindow(GW_HWNDNEXT)`, logs each role, HWND, previous
-and next sibling, then asserts the order is DefView, wallpaper, WorkerW. The
-diagnostic is emitted as `progman child z-order: ...` lines. The affected
-Windows 11 24H2 machine must run the smoke test to provide the final proof that
-the visible icon layer is above the wallpaper; CI's Windows Server shell may
-not reproduce the compositor behavior.
+and next sibling, then asserts the relative order DefView < wallpaper <
+WorkerW. The diagnostic is emitted as `progman child z-order: ...` lines. The
+updated CI result and a rerun on the affected Windows 11 24H2 machine are
+pending; that machine's output remains the final compositor proof.
 
 The backend's live test still reports the discovered shell tree and resulting
 surface styles. On the current raised-child path, the host window's extended

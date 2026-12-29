@@ -154,8 +154,8 @@ fn preserve_repositions_then_checks_z_order_without_reparenting() {
     assert_eq!(
         calls,
         vec![
-            Pos(SURFACE, Window(DEF_VIEW), [0; 4], FLAGS),
-            Pos(OTHER, Window(DEF_VIEW), [0; 4], FLAGS),
+            Pos(SURFACE, Window(WORKER_W), [0; 4], FLAGS),
+            Pos(OTHER, Window(WORKER_W), [0; 4], FLAGS),
             EnumChildren(PROGMAN),
         ]
     );
@@ -279,7 +279,7 @@ fn raised_child_calls_are_in_exact_order() {
         vec![
             SetLong(SURFACE, GWL_STYLE, WS_CHILD),
             SetParent(SURFACE, PROGMAN),
-            Pos(SURFACE, Window(DEF_VIEW), [0; 4], FLAGS),
+            Pos(SURFACE, Window(WORKER_W), [0; 4], FLAGS),
             EnumChildren(PROGMAN),
         ]
     );
