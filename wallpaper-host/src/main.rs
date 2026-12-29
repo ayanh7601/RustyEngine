@@ -32,7 +32,7 @@ fn main() -> ExitCode {
     let args = match logic::Args::parse(std::env::args().skip(1)) {
         Ok(args) => args,
         Err(error) => {
-            eprintln!("{error}\nusage: wallpaper-host [--run-for-seconds N] [--debug] [--no-wgpu] [--scene PATH]");
+            eprintln!("{error}\nusage: wallpaper-host [--run-for-seconds N] [--debug] [--no-wgpu] [--scene PATH | --media PATH]");
             return ExitCode::from(2);
         }
     };

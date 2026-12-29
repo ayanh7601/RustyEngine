@@ -7,12 +7,15 @@ use wallpaper_backend::backend::{
     AttachOutcome, DesktopBackend, Hwnd, Layout, ShellTree, SurfaceHandle,
 };
 use wallpaper_pause::{adapter, evaluate, PauseConfig, Snapshot};
-use wallpaper_render::{builtin_gradient, load_scene_package, RenderError, Renderer};
+use wallpaper_render::{
+    builtin_gradient, load_scene_package, MediaDecoder, MediaFrame, RenderError, Renderer,
+};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteObject, FillRect, GetDC, GetMonitorInfoW, MonitorFromPoint, ReleaseDC,
-    MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY,
+    StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO,
+    MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging as wm;
@@ -201,6 +204,49 @@ fn fill(window: &Window, (width, height): (i32, i32), (r, g, b): (u8, u8, u8)) -
     }
 }
 
+fn paint_media(window: &Window, frame: &MediaFrame) -> bool {
+    let (width, height) = client_size(window.0);
+    if width == 0 || height == 0 || frame.width == 0 || frame.height == 0 {
+        return false;
+    }
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: frame.width as i32,
+            biHeight: -(frame.height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: frame.bgra.len().min(u32::MAX as usize) as u32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    unsafe {
+        let dc = GetDC(window.0);
+        if dc.is_invalid() {
+            return false;
+        }
+        let result = StretchDIBits(
+            dc,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            0,
+            0,
+            frame.width as i32,
+            frame.height as i32,
+            Some(frame.bgra.as_ptr().cast()),
+            &info,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+        ReleaseDC(window.0, dc);
+        result != 0 && result != -1
+    }
+}
+
 /// Width and height of the window's client area.
 pub fn client_size(hwnd: HWND) -> (u32, u32) {
     let mut area = RECT::default();
@@ -303,8 +349,18 @@ pub fn run(args: &Args) -> Result<(), String> {
     let (monitor, bounds) = primary_display()?;
     let size = place(&window, bounds)?;
     log_progman_z_order(&shell, surface.hwnd());
+    let mut media = args
+        .media
+        .as_deref()
+        .map(MediaDecoder::open)
+        .transpose()
+        .map_err(|error| format!("could not decode media: {error}"))?;
     // Declared after `window`, so it is dropped before the window is destroyed.
-    let mut renderer = start_renderer(args, &window);
+    let mut renderer = if media.is_none() {
+        start_renderer(args, &window)
+    } else {
+        None
+    };
     let mut failures = 0u32;
 
     let config = PauseConfig {
@@ -339,28 +395,45 @@ pub fn run(args: &Args) -> Result<(), String> {
         }
         // While paused the last frame stays on screen.
         if paused != Some(true) {
-            match renderer.as_mut().map(render) {
-                None => {
-                    if fill(&window, size, logic::color(frames)) {
+            if let Some(media) = media.as_mut() {
+                match media.next_frame() {
+                    Ok(Some(frame)) => {
+                        if !paint_media(&window, &frame) {
+                            return Err("could not paint decoded media frame".into());
+                        }
                         frames += 1;
                     }
+                    Ok(None) => {}
+                    Err(error) => return Err(format!("media playback failed: {error}")),
                 }
-                Some(Ok(())) => {
-                    if frames == 0 {
-                        tracing::info!("wgpu presented its first frame");
+            } else {
+                match renderer.as_mut().map(render) {
+                    None => {
+                        if fill(&window, size, logic::color(frames)) {
+                            frames += 1;
+                        }
                     }
-                    frames += 1;
-                    failures = 0;
-                }
-                Some(Err(RenderError::Timeout)) => {}
-                Some(Err(error)) => {
-                    if failures == 0 {
-                        tracing::warn!("wgpu frame failed: {error}");
+                    Some(Ok(())) => {
+                        if frames == 0 {
+                            tracing::info!("wgpu presented its first frame");
+                        }
+                        frames += 1;
+                        failures = 0;
                     }
-                    failures += 1;
-                    if matches!(error, RenderError::DeviceLost) || failures >= MAX_RENDER_FAILURES {
-                        tracing::warn!("giving up on wgpu: {error}; painting with GDI fallback");
-                        renderer = None;
+                    Some(Err(RenderError::Timeout)) => {}
+                    Some(Err(error)) => {
+                        if failures == 0 {
+                            tracing::warn!("wgpu frame failed: {error}");
+                        }
+                        failures += 1;
+                        if matches!(error, RenderError::DeviceLost)
+                            || failures >= MAX_RENDER_FAILURES
+                        {
+                            tracing::warn!(
+                                "giving up on wgpu: {error}; painting with GDI fallback"
+                            );
+                            renderer = None;
+                        }
                     }
                 }
             }

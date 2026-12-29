@@ -5,7 +5,11 @@ members = [
     "wallpaper-pause",
     "wallpaper-render",
     "wallpaper-host",
+    "wallpaper-ui",
+    "rusty-wallpaper",
 ]
 
 [workspace.dependencies]
 tracing = "0.1"
+tracing-subscriber = "0.3"
+anyhow = "1"

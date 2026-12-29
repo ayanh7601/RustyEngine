@@ -28,6 +28,12 @@ jobs:
       - name: Unit tests (all)
         run: cargo test --all-targets --workspace
 
+      - name: Wallpaper UI unit tests
+        run: cargo test -p wallpaper-ui
+
+      - name: List wallpaper commands
+        run: cargo run -p rusty-wallpaper -- --list-commands
+
       - name: Live attach test (ignored by default)
         shell: pwsh
         run: cargo test -p wallpaper-backend live_attach -- --ignored --nocapture

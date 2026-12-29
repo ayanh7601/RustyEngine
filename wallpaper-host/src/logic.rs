@@ -11,6 +11,7 @@ pub struct Args {
     pub debug: bool,
     pub no_wgpu: bool,
     pub scene: Option<PathBuf>,
+    pub media: Option<PathBuf>,
 }
 
 impl Args {
@@ -27,6 +28,13 @@ impl Args {
                     }
                     out.scene = Some(PathBuf::from(path));
                 }
+                "--media" => {
+                    let path = args.next().ok_or("--media needs a file path")?;
+                    if path.starts_with("--") {
+                        return Err("--media needs a file path".into());
+                    }
+                    out.media = Some(PathBuf::from(path));
+                }
                 "--run-for-seconds" => {
                     let secs = args
                         .next()
@@ -36,6 +44,9 @@ impl Args {
                 }
                 other => return Err(format!("unknown argument: {other}")),
             }
+        }
+        if out.scene.is_some() && out.media.is_some() {
+            return Err("--scene and --media cannot be used together".into());
         }
         Ok(out)
     }
@@ -80,7 +91,11 @@ mod tests {
         let args = parse(&["--scene", "scenes/aurora", "--no-wgpu"]).unwrap();
         assert_eq!(args.scene, Some(PathBuf::from("scenes/aurora")));
         assert!(args.no_wgpu);
+        let args = parse(&["--media", "wallpapers/loop.gif"]).unwrap();
+        assert_eq!(args.media, Some(PathBuf::from("wallpapers/loop.gif")));
         assert!(parse(&["--scene"]).is_err());
+        assert!(parse(&["--media"]).is_err());
+        assert!(parse(&["--media", "--no-wgpu"]).is_err());
         assert!(parse(&["--scene", "--no-wgpu"]).is_err());
         assert!(parse(&["--run-for-seconds"]).is_err());
         assert!(parse(&["--nope"]).is_err());

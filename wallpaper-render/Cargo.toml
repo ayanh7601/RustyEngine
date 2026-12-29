@@ -12,11 +12,14 @@ tracing = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 wallpaper-backend = { path = "../wallpaper-backend" }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 wgpu = "22"
 raw-window-handle = "0.6"
 pollster = "0.3"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

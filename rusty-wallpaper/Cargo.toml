@@ -1,0 +1,10 @@
+[package]
+name = "rusty-wallpaper"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+wallpaper-ui = { path = "../wallpaper-ui" }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
