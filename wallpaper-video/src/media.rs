@@ -54,6 +54,7 @@ enum Source {
         path: PathBuf,
         frames: AnimationFrames,
     },
+    #[cfg(windows)]
     Video(VideoDecoder),
 }
 
@@ -97,7 +98,14 @@ impl MediaDecoder {
                 Source::Static(Some(MediaFrame::from_rgba(decoded.to_rgba8())))
             }
             "mp4" | "m4v" | "mov" | "avi" | "wmv" | "mkv" | "webm" => {
-                Source::Video(VideoDecoder::open(path)?)
+                #[cfg(windows)]
+                {
+                    Source::Video(VideoDecoder::open(path)?)
+                }
+                #[cfg(not(windows))]
+                {
+                    return Err(MediaError::Unsupported(extension));
+                }
             }
             _ => return Err(MediaError::Unsupported(extension)),
         };
@@ -137,6 +145,7 @@ impl MediaDecoder {
                     None => (None, Duration::ZERO),
                 }
             }
+            #[cfg(windows)]
             Source::Video(video) => match video.next_frame()? {
                 Some((frame, delay)) => (Some(frame), delay),
                 None => (None, Duration::ZERO),
@@ -181,14 +190,16 @@ fn open_webp(path: &Path) -> Result<AnimationFrames, MediaError> {
     Ok(decoder.into_frames())
 }
 
+#[cfg(windows)]
 struct VideoDecoder {
     path: PathBuf,
-    reader: windows::Win32::Media::MediaFoundation::IMFSourceReader,
+    reader: Option<windows::Win32::Media::MediaFoundation::IMFSourceReader>,
     width: u32,
     height: u32,
     bottom_up: bool,
 }
 
+#[cfg(windows)]
 impl VideoDecoder {
     fn open(path: &Path) -> Result<Self, MediaError> {
         use windows::Win32::Media::MediaFoundation::{MFStartup, MFSTARTUP_FULL, MF_VERSION};
@@ -208,7 +219,7 @@ impl VideoDecoder {
         match Self::create_reader(path) {
             Ok((reader, width, height, bottom_up)) => Ok(Self {
                 path: path.to_path_buf(),
-                reader,
+                reader: Some(reader),
                 width,
                 height,
                 bottom_up,
@@ -251,8 +262,8 @@ impl VideoDecoder {
         let mut attributes = None;
         unsafe { MFCreateAttributes(&mut attributes, 1) }
             .map_err(|error| foundation_error("creating reader attributes", error))?;
-        let attributes = attributes
-            .ok_or_else(|| MediaError::Foundation("no reader attributes".into()))?;
+        let attributes =
+            attributes.ok_or_else(|| MediaError::Foundation("no reader attributes".into()))?;
         unsafe { attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1) }
             .map_err(|error| foundation_error("enabling video processing", error))?;
         let reader = unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attributes) }
@@ -297,12 +308,17 @@ impl VideoDecoder {
             let mut sample = None;
             unsafe {
                 self.reader
+                    .as_ref()
+                    .ok_or_else(|| MediaError::Foundation("video reader was released".into()))?
                     .ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample))
                     .map_err(|error| foundation_error("decoding video frame", error))?;
             }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                (self.reader, self.width, self.height, self.bottom_up) =
-                    Self::create_reader(&self.path)?;
+                let (reader, width, height, bottom_up) = Self::create_reader(&self.path)?;
+                self.reader = Some(reader);
+                self.width = width;
+                self.height = height;
+                self.bottom_up = bottom_up;
                 continue;
             }
             let Some(sample) = sample else {
@@ -356,8 +372,10 @@ impl VideoDecoder {
     }
 }
 
+#[cfg(windows)]
 impl Drop for VideoDecoder {
     fn drop(&mut self) {
+        drop(self.reader.take());
         unsafe {
             let _ = windows::Win32::Media::MediaFoundation::MFShutdown();
             windows::Win32::System::Com::CoUninitialize();
@@ -365,6 +383,46 @@ impl Drop for VideoDecoder {
     }
 }
 
+#[cfg(windows)]
 fn foundation_error(context: &str, error: windows::core::Error) -> MediaError {
     MediaError::Foundation(format!("{context}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Frame, Rgba, RgbaImage};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_file(extension: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "wallpaper-video-{}-{nonce}.{extension}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn media_decoder_opens_generated_png_and_gif() {
+        let image = RgbaImage::from_pixel(3, 2, Rgba([12, 34, 56, 255]));
+        let png_path = temp_file("png");
+        image.save(&png_path).unwrap();
+        let mut png = MediaDecoder::open(&png_path).unwrap();
+        let frame = png.next_frame().unwrap().unwrap();
+        assert_eq!((frame.width, frame.height), (3, 2));
+        std::fs::remove_file(&png_path).unwrap();
+
+        let gif_path = temp_file("gif");
+        let file = File::create(&gif_path).unwrap();
+        let mut encoder = image::codecs::gif::GifEncoder::new(file);
+        encoder.encode_frame(Frame::new(image)).unwrap();
+        drop(encoder);
+        let mut gif = MediaDecoder::open(&gif_path).unwrap();
+        let frame = gif.next_frame().unwrap().unwrap();
+        assert_eq!((frame.width, frame.height), (3, 2));
+        std::fs::remove_file(&gif_path).unwrap();
+    }
 }

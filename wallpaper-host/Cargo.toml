@@ -12,7 +12,7 @@ toml = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 wallpaper-backend = { path = "../wallpaper-backend" }
-wallpaper-render = { path = "../wallpaper-render" }
+wallpaper-video = { path = "../wallpaper-video" }
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

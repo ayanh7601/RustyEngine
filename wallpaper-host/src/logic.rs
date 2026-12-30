@@ -10,8 +10,6 @@ use wallpaper_pause::{AppAction, AppRule, PauseConfig, PauseDecision, Strategy};
 pub struct Args {
     pub run_for: Option<Duration>,
     pub debug: bool,
-    pub no_wgpu: bool,
-    pub scene: Option<PathBuf>,
     pub media: Option<PathBuf>,
     pub config: Option<PathBuf>,
     pub app_rules: Option<PathBuf>,
@@ -23,13 +21,9 @@ impl Args {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--debug" => out.debug = true,
-                "--no-wgpu" => out.no_wgpu = true,
-                "--scene" => {
-                    let path = args.next().ok_or("--scene needs a directory path")?;
-                    if path.starts_with("--") {
-                        return Err("--scene needs a directory path".into());
-                    }
-                    out.scene = Some(PathBuf::from(path));
+                "--scene" => return Err("--scene is supported by wallpaper-shader-host.exe".into()),
+                "--no-wgpu" => {
+                    return Err("--no-wgpu is supported by wallpaper-shader-host.exe".into())
                 }
                 "--media" => {
                     let path = args.next().ok_or("--media needs a file path")?;
@@ -62,8 +56,8 @@ impl Args {
                 other => return Err(format!("unknown argument: {other}")),
             }
         }
-        if out.scene.is_some() && out.media.is_some() {
-            return Err("--scene and --media cannot be used together".into());
+        if out.media.is_none() {
+            return Err("wallpaper-host needs --media <file>".into());
         }
         Ok(out)
     }
@@ -196,20 +190,6 @@ pub fn is_paused(decision: &PauseDecision, display: &str) -> bool {
     }
 }
 
-/// Smooth hue cycle, one turn every 360 frames. Returns (r, g, b).
-pub fn color(frame: u64) -> (u8, u8, u8) {
-    let hue = (frame % 360) as u32;
-    let ramp = ((hue % 60) * 255 / 60) as u8;
-    match hue / 60 {
-        0 => (255, ramp, 0),
-        1 => (255 - ramp, 255, 0),
-        2 => (0, 255, ramp),
-        3 => (0, 255 - ramp, 255),
-        4 => (ramp, 0, 255),
-        _ => (255, 0, 255 - ramp),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,21 +200,30 @@ mod tests {
 
     #[test]
     fn parses_flags_and_rejects_bad_input() {
-        let args = parse(&["--run-for-seconds", "3", "--debug"]).unwrap();
+        let args = parse(&["--run-for-seconds", "3", "--debug", "--media", "a.mp4"]).unwrap();
         assert_eq!(args.run_for, Some(Duration::from_secs(3)));
         assert!(args.debug);
-        let args = parse(&["--scene", "scenes/aurora", "--no-wgpu"]).unwrap();
-        assert_eq!(args.scene, Some(PathBuf::from("scenes/aurora")));
-        assert!(args.no_wgpu);
         let args = parse(&["--media", "wallpapers/loop.gif"]).unwrap();
         assert_eq!(args.media, Some(PathBuf::from("wallpapers/loop.gif")));
-        let args = parse(&["--config", "config.toml", "--app-rules", "app_rules.toml"]).unwrap();
+        let args = parse(&[
+            "--config",
+            "config.toml",
+            "--app-rules",
+            "app_rules.toml",
+            "--media",
+            "a.mp4",
+        ])
+        .unwrap();
         assert_eq!(args.config, Some(PathBuf::from("config.toml")));
         assert_eq!(args.app_rules, Some(PathBuf::from("app_rules.toml")));
-        assert!(parse(&["--scene"]).is_err());
         assert!(parse(&["--media"]).is_err());
-        assert!(parse(&["--media", "--no-wgpu"]).is_err());
-        assert!(parse(&["--scene", "--no-wgpu"]).is_err());
+        assert!(parse(&["--scene", "scenes/aurora"])
+            .unwrap_err()
+            .contains("wallpaper-shader-host"));
+        assert!(parse(&["--no-wgpu"])
+            .unwrap_err()
+            .contains("wallpaper-shader-host"));
+        assert!(parse(&[]).is_err());
         assert!(parse(&["--run-for-seconds"]).is_err());
         assert!(parse(&["--nope"]).is_err());
     }

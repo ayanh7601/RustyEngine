@@ -208,12 +208,17 @@ fn start_host(scene: &Path, config_path: &Path, rules_path: &Path) -> Result<Chi
         return Err("this file format is not supported by the renderer".into());
     }
 
+    let host_name = if is_scene {
+        "wallpaper-shader-host.exe"
+    } else {
+        "wallpaper-host.exe"
+    };
     let host = std::env::current_exe()
         .map_err(|error| format!("could not locate RustyWallpaper: {error}"))?
-        .with_file_name("wallpaper-host.exe");
+        .with_file_name(host_name);
     if !host.is_file() {
         return Err(format!(
-            "wallpaper-host.exe was not found beside the app ({})",
+            "{host_name} was not found beside the app ({})",
             host.display()
         ));
     }

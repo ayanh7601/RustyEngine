@@ -4212,7 +4212,7 @@ dependencies = [
  "tracing-subscriber",
  "wallpaper-backend",
  "wallpaper-pause",
- "wallpaper-render",
+ "wallpaper-video",
  "windows 0.58.0",
 ]
 
@@ -4230,7 +4230,6 @@ name = "wallpaper-render"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
- "image",
  "naga 22.1.0",
  "pollster 0.3.0",
  "raw-window-handle",
@@ -4239,6 +4238,20 @@ dependencies = [
  "tracing",
  "wallpaper-backend",
  "wgpu 22.1.0",
+ "windows 0.58.0",
+]
+
+[[package]]
+name = "wallpaper-shader-host"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml 0.8.2",
+ "tracing",
+ "tracing-subscriber",
+ "wallpaper-backend",
+ "wallpaper-pause",
+ "wallpaper-render",
  "windows 0.58.0",
 ]
 
@@ -4259,6 +4272,16 @@ dependencies = [
  "tracing",
  "tray-icon",
  "wallpaper-render",
+ "windows 0.58.0",
+]
+
+[[package]]
+name = "wallpaper-video"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "thiserror 2.0.24",
+ "tracing",
  "windows 0.58.0",
 ]
 

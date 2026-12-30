@@ -4,7 +4,9 @@ members = [
     "wallpaper-backend",
     "wallpaper-pause",
     "wallpaper-render",
+    "wallpaper-video",
     "wallpaper-host",
+    "wallpaper-shader-host",
     "wallpaper-ui",
     "rusty-wallpaper",
 ]

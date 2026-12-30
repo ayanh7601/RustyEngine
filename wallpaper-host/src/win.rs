@@ -8,22 +8,18 @@ use wallpaper_backend::backend::{
     AttachOutcome, DesktopBackend, Hwnd, Layout, ShellTree, SurfaceHandle,
 };
 use wallpaper_pause::{adapter, evaluate, Snapshot};
-use wallpaper_render::{
-    builtin_gradient, load_scene_package, GpuVideo, MediaDecoder, MediaFrame, RenderError, Renderer,
-};
+use wallpaper_video::{GpuVideo, MediaDecoder, MediaFrame};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, FillRect, GetDC, GetMonitorInfoW, MonitorFromPoint, ReleaseDC,
-    StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO,
-    MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY, SRCCOPY,
+    GetDC, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, StretchDIBits, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO, MONITORINFOEXW,
+    MONITOR_DEFAULTTOPRIMARY, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging as wm;
 
 const FRAME: Duration = Duration::from_millis(16);
-/// Consecutive failed frames (about a second) before giving up on wgpu.
-const MAX_RENDER_FAILURES: u32 = 60;
 const CLASS: PCWSTR = w!("RustyEngineWallpaper");
 pub(crate) const WM_APP_PAUSE: u32 = wm::WM_APP + 1;
 pub(crate) const WM_APP_RESUME: u32 = wm::WM_APP + 2;
@@ -208,28 +204,6 @@ fn pump_messages() -> bool {
     true
 }
 
-fn fill(window: &Window, (width, height): (i32, i32), (r, g, b): (u8, u8, u8)) -> bool {
-    let area = RECT {
-        left: 0,
-        top: 0,
-        right: width,
-        bottom: height,
-    };
-    unsafe {
-        let dc = GetDC(window.0);
-        if dc.is_invalid() {
-            return false;
-        }
-        // COLORREF is 0x00BBGGRR.
-        let color = u32::from_le_bytes([r, g, b, 0]);
-        let brush = CreateSolidBrush(COLORREF(color));
-        let filled = FillRect(dc, &area, brush) != 0;
-        let _ = DeleteObject(brush);
-        ReleaseDC(window.0, dc);
-        filled
-    }
-}
-
 fn paint_media(window: &Window, frame: &MediaFrame) -> bool {
     let (width, height) = client_size(window.0);
     if width == 0 || height == 0 || frame.width == 0 || frame.height == 0 {
@@ -282,25 +256,24 @@ pub fn client_size(hwnd: HWND) -> (u32, u32) {
     (area.right.max(0) as u32, area.bottom.max(0) as u32)
 }
 
-fn open_media(path: &std::path::Path) -> Result<MediaDecoder, String> {
-    MediaDecoder::open(path).map_err(|error| format!("could not decode media: {error}"))
-}
-
 /// GPU playback for video files, using the adapter selected by Windows.
 fn start_gpu_video(window: &Window, path: &std::path::Path) -> Option<GpuVideo> {
     if !is_video_path(path) {
         return None;
     }
-    match GpuVideo::open(window.0 .0 as isize, path) {
-        Ok(video) => {
-            tracing::info!("video path: D3D11 (GPU)");
-            Some(video)
-        }
+    let (width, height) = client_size(window.0);
+    match wallpaper_video::open_gpu_video(window.0 .0 as isize, path, width, height) {
+        Ok(video) => Some(video),
         Err(error) => {
             tracing::warn!("GPU video unavailable: {error}; using the CPU");
             None
         }
     }
+}
+
+fn open_media(path: &std::path::Path) -> Result<MediaDecoder, String> {
+    wallpaper_video::open_media_decoder(path)
+        .map_err(|error| format!("could not decode media: {error}"))
 }
 
 fn start_playback(
@@ -313,21 +286,13 @@ fn start_playback(
     } else {
         None
     };
-    let media = if gpu.is_none() {
-        if is_video_path(path) {
-            if hardware_acceleration {
-                tracing::info!("video path: CPU MediaDecoder fallback");
-            } else {
-                tracing::info!("video path: CPU MediaDecoder (hardware acceleration disabled)");
-            }
-        } else {
-            tracing::info!("media path: CPU MediaDecoder");
-        }
-        Some(open_media(path)?)
+    if gpu.is_some() {
+        tracing::info!("video host: using GPU pipeline");
+        Ok((gpu, None))
     } else {
-        None
-    };
-    Ok((gpu, media))
+        tracing::info!("video host: using CPU fallback");
+        Ok((None, Some(open_media(path)?)))
+    }
 }
 
 fn is_video_path(path: &std::path::Path) -> bool {
@@ -338,55 +303,6 @@ fn is_video_path(path: &std::path::Path) -> bool {
                 .iter()
                 .any(|video_extension| extension.eq_ignore_ascii_case(video_extension))
         })
-}
-
-fn start_renderer(args: &Args, window: &Window) -> Option<Renderer> {
-    if args.no_wgpu {
-        tracing::info!("painting with GDI fallback (--no-wgpu)");
-        return None;
-    }
-    let scene = match args.scene.as_deref() {
-        Some(path) => match load_scene_package(path) {
-            Ok(scene) => {
-                tracing::info!(
-                    "scene loaded: name={} speed={} hue={}",
-                    scene.name,
-                    scene.speed,
-                    scene.hue
-                );
-                scene
-            }
-            Err(error) => {
-                tracing::warn!("scene load failed: {error}; using built-in gradient");
-                builtin_gradient()
-            }
-        },
-        None => builtin_gradient(),
-    };
-    let (width, height) = client_size(window.0);
-    match Renderer::new(Hwnd(window.0 .0 as isize), width, height, &scene) {
-        Ok(renderer) => {
-            let format = renderer.format();
-            tracing::info!("wgpu surface configured: {format:?} {width}x{height}");
-            Some(renderer)
-        }
-        Err(err) => {
-            tracing::warn!("wgpu surface creation failed: {err}; falling back to GDI");
-            tracing::info!("painting with GDI fallback");
-            None
-        }
-    }
-}
-
-/// Render one frame, reconfiguring and retrying once if the surface is stale.
-fn render(renderer: &mut Renderer) -> Result<(), RenderError> {
-    match renderer.render_frame() {
-        Err(RenderError::SurfaceLost | RenderError::SurfaceOutdated) => {
-            renderer.reconfigure()?;
-            renderer.render_frame()
-        }
-        other => other,
-    }
 }
 
 /// What might have caused a pause, for `--debug`.
@@ -412,19 +328,14 @@ pub fn run(args: &Args) -> Result<(), String> {
     let pause_enabled = loaded.enabled;
     let evaluate_every = loaded.poll_interval;
     tracing::info!(strategy = ?config.strategy, enabled = pause_enabled, "pause configuration loaded");
-    // On the raised desktop (Windows 11 24H2+), GDI painting only shows in a
-    // layered child. Media is always painted with GDI.
-    let window = Window::create(args.media.is_some() || args.no_wgpu)?;
+    let window = Window::create(true)?;
 
     let backend = WindowsBackend::new(RealWin32);
     let surface = SurfaceHandle::from_raw(Hwnd(window.0 .0 as isize));
-    let shell = match backend.discover_shell() {
-        Ok(shell) => shell,
-        Err(error) => {
-            tracing::warn!(%error, "cannot attach wallpaper");
-            return Err(format!("could not attach: {error}"));
-        }
-    };
+    let shell = backend.discover_shell().map_err(|error| {
+        tracing::warn!(%error, "cannot attach wallpaper");
+        format!("could not attach: {error}")
+    })?;
     let outcome = backend.attach(&surface, &shell);
     tracing::info!("attach outcome: {outcome:?}");
     match outcome {
@@ -438,28 +349,21 @@ pub fn run(args: &Args) -> Result<(), String> {
     }
 
     let (monitor, bounds) = primary_display()?;
-    let size = place(&window, bounds)?;
+    place(&window, bounds)?;
     log_progman_z_order(&shell, surface.hwnd());
-    let (mut gpu, mut media) = match args.media.as_deref() {
-        Some(path) => start_playback(&window, path, hardware_acceleration)?,
-        None => (None, None),
-    };
-    // Declared after `window`, so it is dropped before the window is destroyed.
-    let mut renderer = if args.media.is_none() {
-        start_renderer(args, &window)
-    } else {
-        None
-    };
-    let mut failures = 0u32;
-
+    let path = args
+        .media
+        .as_deref()
+        .ok_or("wallpaper-host needs --media <file>")?;
+    let (mut gpu, mut media) = start_playback(&window, path, hardware_acceleration)?;
     let mut paused = None;
     let mut last_eval: Option<Instant> = None;
     let mut was_manual_paused = false;
     let mut playback_released = false;
+    let mut paused_frame: Option<MediaFrame> = None;
     let mut frames = 0u64;
-
-    // Time the run from here, so slow start-up (first wgpu init) does not use it up.
     let started = Instant::now();
+
     while pump_messages() {
         if args.run_for.is_some_and(|limit| started.elapsed() >= limit) {
             break;
@@ -468,45 +372,69 @@ pub fn run(args: &Args) -> Result<(), String> {
         if manual_pause {
             paused = Some(true);
         } else if was_manual_paused {
-            // Re-evaluate immediately after a user resume.
             last_eval = None;
         }
         was_manual_paused = manual_pause;
         let frame_start = Instant::now();
         if last_eval.is_none_or(|at| at.elapsed() >= evaluate_every) {
-            let snapshot = adapter::collect_snapshot();
+            let app_snapshot = adapter::collect_snapshot();
             let now = if pause_enabled {
-                let decision = evaluate(&snapshot, &config);
+                let decision = evaluate(&app_snapshot, &config);
                 logic::is_paused(&decision, &monitor)
             } else {
                 false
             } || MANUAL_PAUSE.load(Ordering::Relaxed);
             if paused != Some(now) {
                 tracing::info!("pause decision: paused={now} display={monitor}");
-                log_candidates(&snapshot, &monitor);
+                log_candidates(&app_snapshot, &monitor);
                 paused = Some(now);
-            }
-            if let Some(renderer) = renderer.as_mut() {
-                let (width, height) = client_size(window.0);
-                if width > 0 && height > 0 && renderer.size() != (width, height) {
-                    renderer.resize(width, height);
-                }
             }
             last_eval = Some(Instant::now());
         }
+
         if paused == Some(true) && !playback_released {
-            // Keep the displayed frame, but release Media Foundation and D3D11
-            // objects while playback is paused.
+            let snapshot = gpu
+                .as_ref()
+                .and_then(|video| match video.snapshot_last_frame() {
+                    Ok(bytes) => Some(MediaFrame {
+                        width: video.size().0,
+                        height: video.size().1,
+                        bgra: bytes,
+                    }),
+                    Err(error) => {
+                        tracing::warn!(%error, "gpu video: couldn't save paused frame");
+                        None
+                    }
+                });
             gpu = None;
             media = None;
+            if let Some(frame) = snapshot {
+                let bytes = frame.bgra.len();
+                if !paint_media(&window, &frame) {
+                    return Err("could not paint paused video snapshot".into());
+                }
+                tracing::info!(
+                    "gpu video: paused, snapshot saved ({bytes} bytes), resources released"
+                );
+                paused_frame = Some(frame);
+            } else {
+                paused_frame = None;
+                tracing::info!("video host: playback resources released while paused");
+            }
             playback_released = true;
         } else if paused == Some(false) && playback_released {
-            if let Some(path) = args.media.as_deref() {
-                (gpu, media) = start_playback(&window, path, hardware_acceleration)?;
+            let resume_started = Instant::now();
+            (gpu, media) = start_playback(&window, path, hardware_acceleration)?;
+            if gpu.is_some() {
+                tracing::info!(
+                    "gpu video: resumed, first frame in {} ms",
+                    resume_started.elapsed().as_millis()
+                );
             }
+            paused_frame = None;
             playback_released = false;
         }
-        // While paused the last frame stays on screen.
+
         if paused != Some(true) {
             if let Some(video) = gpu.as_mut() {
                 match video.present_next() {
@@ -514,12 +442,12 @@ pub fn run(args: &Args) -> Result<(), String> {
                     Err(error) => {
                         tracing::warn!("GPU video failed: {error}; using the CPU");
                         gpu = None;
-                        tracing::info!("video path: CPU MediaDecoder fallback");
-                        media = args.media.as_deref().map(open_media).transpose()?;
+                        media = Some(open_media(path)?);
+                        tracing::info!("video host: using CPU fallback");
                     }
                 }
-            } else if let Some(media) = media.as_mut() {
-                match media.next_frame() {
+            } else if let Some(decoder) = media.as_mut() {
+                match decoder.next_frame() {
                     Ok(Some(frame)) => {
                         if !paint_media(&window, &frame) {
                             return Err("could not paint decoded media frame".into());
@@ -529,40 +457,9 @@ pub fn run(args: &Args) -> Result<(), String> {
                     Ok(None) => {}
                     Err(error) => return Err(format!("media playback failed: {error}")),
                 }
-            } else {
-                match renderer.as_mut().map(render) {
-                    None => {
-                        if fill(&window, size, logic::color(frames)) {
-                            frames += 1;
-                        }
-                    }
-                    Some(Ok(())) => {
-                        if frames == 0 {
-                            tracing::info!("wgpu presented its first frame");
-                        }
-                        frames += 1;
-                        failures = 0;
-                    }
-                    Some(Err(RenderError::Timeout)) => {}
-                    Some(Err(error)) => {
-                        if failures == 0 {
-                            tracing::warn!("wgpu frame failed: {error}");
-                        }
-                        failures += 1;
-                        if matches!(error, RenderError::DeviceLost)
-                            || failures >= MAX_RENDER_FAILURES
-                        {
-                            tracing::warn!(
-                                "giving up on wgpu: {error}; painting with GDI fallback"
-                            );
-                            renderer = None;
-                        }
-                    }
-                }
             }
         }
-        // Vsync may already have used up the frame time. Media wakes when its
-        // next frame is due.
+
         let due = gpu
             .as_ref()
             .map(GpuVideo::until_due)
@@ -574,15 +471,11 @@ pub fn run(args: &Args) -> Result<(), String> {
         std::thread::sleep(wait);
     }
 
-    // Explorer destroys child windows when it restarts. Recovery is not wired yet.
     if !window.exists() {
         return Err("wallpaper window was destroyed externally".into());
     }
-    let painter = match (&gpu, &renderer) {
-        (Some(_), _) => "D3D11 video",
-        (None, Some(_)) => "wgpu",
-        (None, None) => "GDI",
-    };
+    let painter = if gpu.is_some() { "D3D11 video" } else { "GDI" };
     tracing::info!("exiting after painting {frames} frames ({painter})");
+    drop(paused_frame);
     Ok(())
 }

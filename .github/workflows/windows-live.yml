@@ -42,6 +42,10 @@ jobs:
         shell: pwsh
         run: cargo test -p wallpaper-host --test smoke -- --ignored --nocapture
 
+      - name: Shader host smoke test (attach, scene rendering, pause evaluation)
+        shell: pwsh
+        run: cargo test -p wallpaper-shader-host --test smoke -- --ignored --nocapture
+
       - name: Build release
         run: cargo build --release --workspace
 
@@ -51,6 +55,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path bundle/RustyWallpaper | Out-Null
           Copy-Item target/release/rusty-wallpaper.exe bundle/RustyWallpaper/
           Copy-Item target/release/wallpaper-host.exe bundle/RustyWallpaper/
+          Copy-Item target/release/wallpaper-shader-host.exe bundle/RustyWallpaper/
           Copy-Item -Recurse scenes bundle/RustyWallpaper/scenes
           @"
           RustyWallpaper - Lightweight live wallpaper for Windows 11

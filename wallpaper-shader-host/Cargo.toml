@@ -1,0 +1,21 @@
+[package]
+name = "wallpaper-shader-host"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+wallpaper-pause = { path = "../wallpaper-pause" }
+tracing = { workspace = true }
+tracing-subscriber = "0.3"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+wallpaper-backend = { path = "../wallpaper-backend" }
+wallpaper-render = { path = "../wallpaper-render" }
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }
