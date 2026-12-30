@@ -61,13 +61,9 @@ jobs:
           Config is saved in %APPDATA%\RustyWallpaper\
           "@ | Out-File -Encoding utf8 bundle/RustyWallpaper/README.txt
 
-      - name: Create zip
-        shell: pwsh
-        run: Compress-Archive -Path bundle/RustyWallpaper -DestinationPath RustyWallpaper-windows.zip -Force
-
       - name: Upload app bundle
         uses: actions/upload-artifact@v4
         with:
           name: RustyWallpaper-windows
-          path: RustyWallpaper-windows.zip
+          path: bundle
           if-no-files-found: error
