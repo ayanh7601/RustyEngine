@@ -19,11 +19,11 @@ pub fn apply(ctx: &egui::Context) {
         v.panel_fill = BG;
         v.window_fill = PANEL;
         v.extreme_bg_color = PANEL;
-        v.window_stroke = Stroke::new(1.0, LINE);
+        v.window_stroke = Stroke::new(1.0_f32, LINE);
         v.window_corner_radius = CornerRadius::same(12);
         v.selection.bg_fill = ACCENT.gamma_multiply(0.35);
-        v.selection.stroke = Stroke::new(1.0, TEXT);
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+        v.selection.stroke = Stroke::new(1.0_f32, TEXT);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
         v.widgets.noninteractive.fg_stroke.color = TEXT;
         for w in [
             &mut v.widgets.inactive,
@@ -35,7 +35,7 @@ pub fn apply(ctx: &egui::Context) {
         v.widgets.inactive.weak_bg_fill = RAISED;
         v.widgets.inactive.bg_fill = RAISED;
         v.widgets.hovered.weak_bg_fill = LINE;
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
     });
 }
 
