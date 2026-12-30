@@ -41,7 +41,7 @@ pub fn select_attach_mode(progman_ex_style: u32, is_worker_w_parent: bool) -> At
 }
 
 /// Move `hwnd` directly above WorkerW, below DefView in the raised desktop.
-pub(super) fn place_above_worker_w<O: Win32Ops + ?Sized>(
+pub fn place_above_worker_w<O: Win32Ops + ?Sized>(
     ops: &O,
     hwnd: Hwnd,
     worker_w: Hwnd,

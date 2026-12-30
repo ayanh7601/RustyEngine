@@ -53,7 +53,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
 struct Window(HWND);
 
 impl Window {
-    /// Hidden until attached. A tool window, so the evaluator ignores it even
+    /// Visible from creation. A tool window, so the evaluator ignores it even
     /// if it is still top-level.
     fn create() -> Result<Self, String> {
         let instance = unsafe { GetModuleHandleW(None) }.map_err(|e| e.to_string())?;
@@ -71,7 +71,7 @@ impl Window {
                 wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE,
                 CLASS,
                 w!("RustyEngine wallpaper"),
-                wm::WS_POPUP,
+                wm::WS_POPUP | wm::WS_VISIBLE,
                 0,
                 0,
                 1,
@@ -131,7 +131,6 @@ fn place(window: &Window, bounds: RECT) -> Result<(i32, i32), String> {
         )
     }
     .map_err(|e| format!("SetWindowPos failed: {e}"))?;
-    let _ = unsafe { wm::ShowWindow(window.0, wm::SW_SHOWNA) };
     Ok((width, height))
 }
 

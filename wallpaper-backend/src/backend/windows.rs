@@ -41,6 +41,12 @@ impl<O: Win32Ops> WindowsBackend<O> {
         &self.ops
     }
 
+    /// Re-apply the raised-child Z-order. Call after `ShowWindow` if the host
+    /// re-shows the window after `attach`.
+    pub fn place_above_worker_w(&self, surface: &SurfaceHandle, shell: &ShellTree) -> bool {
+        attach::place_above_worker_w(&self.ops, surface.hwnd(), shell.worker_w)
+    }
+
     /// Discover then attach, keeping the reason when discovery fails. The
     /// surface is only borrowed, so the caller can retry with it.
     pub fn attach_to_current_shell(
