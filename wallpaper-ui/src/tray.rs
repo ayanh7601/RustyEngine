@@ -1,12 +1,13 @@
 use crate::config::{AppRules, Config};
 use crate::core::{Command, Status};
-use crate::library::scan_library;
+use crate::library::scan_all_library_items;
 use crate::runtime::WallpaperCore;
 use crate::settings::{SettingsApp, SettingsLaunch, UiEvent};
 use crate::LaunchOptions;
 use anyhow::{Context, Result};
 use eframe::egui;
-use muda::{Menu, MenuItem, PredefinedMenuItem};
+use muda::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use std::collections::HashMap;
 use std::sync::mpsc::channel;
 use tray_icon::menu::MenuEvent;
 use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
@@ -28,13 +29,19 @@ pub(crate) struct TrayMenuState {
 impl TrayMenuState {
     pub(crate) fn update(&self, status: &Status) {
         let (text, can_pause, can_resume) = match status {
-            Status::Stopped => ("Status: Stopped", false, false),
-            Status::Playing { .. } => ("Status: Playing", true, false),
-            Status::Paused { .. } => ("Status: Paused", false, true),
-            Status::GameModeExit => ("Status: Stopped", false, false),
-            Status::Failed { .. } => ("Status: Error", false, false),
+            Status::Stopped => ("Status: Stopped".to_owned(), false, false),
+            Status::Playing { scene } => {
+                let name = scene
+                    .file_name()
+                    .unwrap_or(scene.as_os_str())
+                    .to_string_lossy();
+                (format!("Status: Playing — {name}"), true, false)
+            }
+            Status::Paused { .. } => ("Status: Paused".to_owned(), false, true),
+            Status::GameModeExit => ("Status: Stopped".to_owned(), false, false),
+            Status::Failed { reason } => (format!("Status: Failed — {reason}"), false, false),
         };
-        self.status.set_text(text);
+        self.status.set_text(&text);
         self.pause.set_enabled(can_pause);
         self.resume.set_enabled(can_resume);
     }
@@ -47,10 +54,13 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
     let mut config = Config::load_from(&config_path);
     let rules_path = AppRules::path_for_config(&config_path);
     let mut rules = AppRules::load_from(&rules_path);
-    let library_dir = config_path
+    let data_dir = config_path
         .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join("library");
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let library_dir = data_dir.join("wallpapers");
+    let scene_dir = data_dir.join("scenes");
+    std::fs::create_dir_all(&library_dir)?;
+    std::fs::create_dir_all(&scene_dir)?;
     if first_launch {
         config.save_to(&config_path)?;
         AppRules::save_to(&rules_path, &rules)?;
@@ -58,11 +68,17 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
         AppRules::save_to(&rules_path, &rules)?;
     }
     config.pause_smoothing = config.pause_smoothing.clamp(0.0, 0.5);
-    let items = scan_library(&library_dir, config.wallpaper.as_deref());
+    let items = scan_all_library_items(config.wallpaper.as_deref());
 
     let (command_tx, command_rx) = channel();
     let (status_tx, status_rx) = channel();
-    let core = WallpaperCore::spawn(command_rx, status_tx);
+    let core = WallpaperCore::spawn(
+        command_rx,
+        status_tx,
+        config_path.clone(),
+        AppRules::path_for_config(&config_path),
+    );
+    command_tx.send(Command::UpdateConfig(config.clone()))?;
     command_tx.send(Command::UpdateAppRules(rules.clone()))?;
     if let Some(wallpaper) = config.wallpaper.clone() {
         command_tx.send(Command::StartWallpaper(wallpaper))?;
@@ -73,7 +89,18 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
     let pause_item = MenuItem::with_id(PAUSE_ID, "Pause", false, None);
     let resume_item = MenuItem::with_id(RESUME_ID, "Resume", false, None);
     let settings_item = MenuItem::with_id(SETTINGS_ID, "Settings…", true, None);
-    let wallpaper_item = MenuItem::with_id(WALLPAPER_ID, "Change Wallpaper…", true, None);
+    let library_item = MenuItem::with_id(WALLPAPER_ID, "Wallpaper Library…", true, None);
+    let change_menu = Submenu::new("Change Wallpaper", true);
+    let mut wallpaper_actions = HashMap::new();
+    for (index, item) in items.iter().enumerate() {
+        let id = format!("wallpaper-{index}");
+        let entry = MenuItem::with_id(id.clone(), item.title.clone(), true, None);
+        change_menu.append(&entry)?;
+        wallpaper_actions.insert(id, item.path.clone());
+    }
+    if wallpaper_actions.is_empty() {
+        change_menu.append(&MenuItem::new("No wallpapers found", false, None))?;
+    }
     let quit_item = MenuItem::with_id(QUIT_ID, "Quit", true, None);
     let menu = Menu::new();
     menu.append(&status_item)?;
@@ -81,8 +108,9 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
     menu.append(&pause_item)?;
     menu.append(&resume_item)?;
     menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&library_item)?;
+    menu.append(&change_menu)?;
     menu.append(&settings_item)?;
-    menu.append(&wallpaper_item)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&quit_item)?;
     let tray_menu = TrayMenuState {
@@ -100,18 +128,19 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
         .build()?;
 
     let event_tx = ui_tx.clone();
+    let actions = wallpaper_actions;
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-        let event = match event.id.0.as_str() {
+        let id = event.id.0;
+        let event = match id.as_str() {
             PAUSE_ID => UiEvent::Core(Command::PauseWallpaper),
             RESUME_ID => UiEvent::Core(Command::ResumeWallpaper),
-            SETTINGS_ID => UiEvent::OpenSettings {
-                focus_wallpaper: false,
-            },
-            WALLPAPER_ID => UiEvent::OpenSettings {
-                focus_wallpaper: true,
-            },
+            SETTINGS_ID => UiEvent::OpenGeneral,
+            WALLPAPER_ID => UiEvent::OpenLibrary,
             QUIT_ID => UiEvent::Quit,
-            _ => return,
+            _ => match actions.get(&id) {
+                Some(path) => UiEvent::Core(Command::StartWallpaper(path.clone())),
+                None => return,
+            },
         };
         let _ = event_tx.send(event);
     }));
@@ -129,20 +158,20 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
                 ..
             }
         ) {
-            let _ = event_tx.send(UiEvent::OpenSettings {
-                focus_wallpaper: false,
-            });
+            let _ = event_tx.send(UiEvent::OpenGeneral);
         }
     }));
 
-    let visible = options.show_settings || (!options.start_hidden && first_launch);
+    let visible = options.show_settings;
     let app = SettingsApp::new(SettingsLaunch {
         config,
         rules: std::mem::take(&mut rules),
         config_path: config_path.clone(),
         rules_path,
         library_dir,
+        scene_dir,
         items,
+        show_settings: options.show_settings,
         command_tx: command_tx.clone(),
         status_rx,
         ui_rx,
@@ -156,13 +185,15 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
     };
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("RustyEngine")
+            .with_title("RustyWallpaper")
             .with_icon(app_icon)
+            .with_inner_size([800.0, 600.0])
+            .with_min_inner_size([720.0, 480.0])
             .with_visible(visible),
         ..Default::default()
     };
     let result = eframe::run_native(
-        "RustyEngine",
+        "RustyWallpaper",
         native_options,
         Box::new(move |creation_context| {
             crate::theme::apply(&creation_context.egui_ctx);

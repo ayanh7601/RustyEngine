@@ -97,3 +97,38 @@ fn host_falls_back_on_bad_scene() {
         log.contains("wgpu surface configured") || log.contains("wgpu surface creation failed")
     );
 }
+
+#[test]
+#[ignore = "requires a live Windows desktop; run with --ignored on Windows"]
+fn host_reads_config_file() {
+    let _guard = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
+    let root = std::env::temp_dir().join(format!("rusty-wallpaper-smoke-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let config = root.join("config.toml");
+    let rules = root.join("app_rules.toml");
+    std::fs::write(
+        &config,
+        "pause_algorithm = \"grid\"\nbattery_pause = false\n",
+    )
+    .unwrap();
+    std::fs::write(&rules, "rules = []\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_wallpaper-host"))
+        .args(["--run-for-seconds", "2", "--debug", "--no-wgpu"])
+        .arg("--config")
+        .arg(&config)
+        .arg("--app-rules")
+        .arg(&rules)
+        .output()
+        .expect("could not start wallpaper-host");
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    println!("{log}");
+    assert!(out.status.success(), "host exited with {}", out.status);
+    assert!(log.contains("pause configuration loaded"));
+    assert!(log.contains("strategy=Grid"));
+    assert!(log.contains("pause decision: paused=false"));
+    let _ = std::fs::remove_dir_all(root);
+}

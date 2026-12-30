@@ -1,8 +1,147 @@
 use anyhow::{Context, Result};
+use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 const WEB_LIBRARY_FILE: &str = "web_urls.toml";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WallpaperEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: WallpaperKind,
+    pub preview: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WallpaperKind {
+    Shader,
+    Video,
+    Image,
+    Animation,
+    Gif,
+    WebP,
+}
+
+/// Scan bundled and per-user wallpapers using the standard RustyWallpaper data directory.
+pub fn scan_library() -> Vec<WallpaperEntry> {
+    let app_data =
+        ProjectDirs::from("", "", "RustyWallpaper").map(|dirs| dirs.config_dir().to_path_buf());
+    let exe_scenes = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|dir| dir.join("scenes")));
+    scan_library_from_dirs(
+        exe_scenes.as_deref(),
+        app_data.as_deref().map(|dir| dir.join("scenes")).as_deref(),
+        app_data
+            .as_deref()
+            .map(|dir| dir.join("wallpapers"))
+            .as_deref(),
+    )
+}
+
+/// Scan explicit locations. This keeps the scanner deterministic in tests and portable builds.
+pub fn scan_library_from_dirs(
+    bundled_scenes: Option<&Path>,
+    user_scenes: Option<&Path>,
+    wallpapers: Option<&Path>,
+) -> Vec<WallpaperEntry> {
+    if let Some(path) = wallpapers {
+        let _ = std::fs::create_dir_all(path);
+    }
+    let mut scenes = Vec::new();
+    for directory in [bundled_scenes, user_scenes].into_iter().flatten() {
+        scenes.extend(scan_scene_dir(directory));
+    }
+    scenes.sort_by_key(|entry| entry.name.to_lowercase());
+    scenes.dedup_by(|right, left| right.path == left.path);
+
+    let mut media = wallpapers
+        .into_iter()
+        .flat_map(read_dir_paths)
+        .filter_map(media_entry)
+        .collect::<Vec<_>>();
+    media.sort_by_key(|entry| {
+        (
+            entry
+                .path
+                .extension()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_ascii_lowercase(),
+            entry.name.to_lowercase(),
+        )
+    });
+    scenes.extend(media);
+    scenes
+}
+
+fn scan_scene_dir(directory: &Path) -> Vec<WallpaperEntry> {
+    read_dir_paths(directory)
+        .into_iter()
+        .filter(|path| path.is_dir())
+        .filter_map(|path| {
+            let manifest = path.join("manifest.toml");
+            if !manifest.is_file() || !path.join("shader.wgsl").is_file() {
+                return None;
+            }
+            let name = std::fs::read_to_string(&manifest)
+                .ok()
+                .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+                .and_then(|value| {
+                    value
+                        .get("scene")
+                        .and_then(|scene| scene.get("name"))
+                        .or_else(|| value.get("name"))
+                        .and_then(toml::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| {
+                    path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                });
+            let preview = path.join("preview.png");
+            Some(WallpaperEntry {
+                name,
+                path,
+                kind: WallpaperKind::Shader,
+                preview: preview.is_file().then_some(preview),
+            })
+        })
+        .collect()
+}
+
+fn media_entry(path: PathBuf) -> Option<WallpaperEntry> {
+    if !path.is_file() {
+        return None;
+    }
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    let kind = match extension.as_str() {
+        "mp4" | "mkv" | "webm" | "mov" | "avi" | "wmv" | "m4v" => WallpaperKind::Video,
+        "gif" => WallpaperKind::Gif,
+        "webp" => WallpaperKind::WebP,
+        "png" | "jpg" | "jpeg" | "bmp" => WallpaperKind::Image,
+        _ => return None,
+    };
+    let name = path.file_stem()?.to_string_lossy().into_owned();
+    Some(WallpaperEntry {
+        name,
+        path,
+        kind,
+        preview: None,
+    })
+}
+
+fn read_dir_paths(directory: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect()
+}
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct WebLibrary {
@@ -59,7 +198,7 @@ impl LibraryItem {
     }
 }
 
-pub fn scan_library(directory: &Path, active: Option<&Path>) -> Vec<LibraryItem> {
+pub fn scan_library_items(directory: &Path, active: Option<&Path>) -> Vec<LibraryItem> {
     let mut items: Vec<LibraryItem> = std::fs::read_dir(directory)
         .into_iter()
         .flatten()
@@ -75,6 +214,48 @@ pub fn scan_library(directory: &Path, active: Option<&Path>) -> Vec<LibraryItem>
         }
     }
     items.sort_by_key(|item| item.title.to_lowercase());
+    items
+}
+
+/// UI model combining the standard filesystem library with persisted web entries.
+pub fn scan_all_library_items(active: Option<&Path>) -> Vec<LibraryItem> {
+    let mut items = scan_library()
+        .into_iter()
+        .map(|entry| LibraryItem {
+            path: entry.path,
+            title: entry.name,
+            media_type: match entry.kind {
+                WallpaperKind::Shader => MediaType::Scene,
+                WallpaperKind::Video | WallpaperKind::Gif | WallpaperKind::Animation => {
+                    MediaType::Video
+                }
+                WallpaperKind::Image | WallpaperKind::WebP => MediaType::Image,
+            },
+        })
+        .collect::<Vec<_>>();
+    if let Some(app_data) = ProjectDirs::from("", "", "RustyWallpaper") {
+        items.extend(
+            load_web_urls(&app_data.config_dir().join("wallpapers"))
+                .into_iter()
+                .map(web_item),
+        );
+    }
+    if let Some(active) = active {
+        if !items.iter().any(|item| item.path == active) {
+            items.push(LibraryItem::from_path(active.to_path_buf()));
+        }
+    }
+    items.sort_by_key(|item| {
+        (
+            item.media_type != MediaType::Scene,
+            item.path
+                .extension()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_ascii_lowercase(),
+            item.title.to_lowercase(),
+        )
+    });
     items
 }
 
@@ -238,12 +419,12 @@ mod tests {
         let url = "https://example.com/wallpaper.html";
         add_web_url(&directory, url).unwrap();
         add_web_url(&directory, url).unwrap();
-        let items = scan_library(&directory, None);
+        let items = scan_library_items(&directory, None);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].path, PathBuf::from(url));
         assert_eq!(items[0].media_type, MediaType::Web);
         remove_web_url(&directory, url).unwrap();
-        assert!(scan_library(&directory, None).is_empty());
+        assert!(scan_library_items(&directory, None).is_empty());
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -264,6 +445,30 @@ mod tests {
         assert_ne!(first_import, second_import);
         assert_eq!(std::fs::read_to_string(first_import).unwrap(), "first");
         assert_eq!(std::fs::read_to_string(second_import).unwrap(), "second");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scanner_lists_scenes_before_sorted_media() {
+        let root = temp_dir("scan");
+        let bundled = root.join("bundled");
+        let user_scenes = root.join("user-scenes");
+        let wallpapers = root.join("wallpapers");
+        let scene = bundled.join("aurora");
+        std::fs::create_dir_all(&scene).unwrap();
+        std::fs::create_dir_all(&user_scenes).unwrap();
+        std::fs::create_dir_all(&wallpapers).unwrap();
+        std::fs::write(scene.join("manifest.toml"), "[scene]\nname = \"Aurora\"\n").unwrap();
+        std::fs::write(scene.join("shader.wgsl"), "shader").unwrap();
+        std::fs::write(wallpapers.join("zeta.mp4"), "video").unwrap();
+        std::fs::write(wallpapers.join("alpha.gif"), "gif").unwrap();
+
+        let entries = scan_library_from_dirs(Some(&bundled), Some(&user_scenes), Some(&wallpapers));
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].kind, WallpaperKind::Shader);
+        assert_eq!(entries[0].name, "Aurora");
+        assert_eq!(entries[1].path.file_name().unwrap(), "alpha.gif");
+        assert_eq!(entries[2].path.file_name().unwrap(), "zeta.mp4");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

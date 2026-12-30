@@ -16,6 +16,9 @@ pub struct Config {
     /// Start at login.
     #[serde(default)]
     pub start_on_boot: bool,
+    /// Pause on battery power.
+    #[serde(default = "default_true")]
+    pub battery_pause: bool,
     /// Mute audio.
     #[serde(default = "default_true")]
     pub mute: bool,
@@ -31,6 +34,7 @@ impl Default for Config {
             pause_algorithm: PauseAlgorithm::default(),
             pause_smoothing: default_smoothing(),
             start_on_boot: false,
+            battery_pause: true,
             mute: true,
             poll_interval_ms: default_poll_ms(),
         }
@@ -215,6 +219,7 @@ mod tests {
             pause_algorithm: PauseAlgorithm::Grid,
             pause_smoothing: 0.2,
             start_on_boot: true,
+            battery_pause: false,
             mute: false,
             poll_interval_ms: 500,
         };

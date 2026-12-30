@@ -1,9 +1,10 @@
 //! Platform-independent parts of the host.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use serde::Deserialize;
 use std::path::PathBuf;
 use std::time::Duration;
-use wallpaper_pause::PauseDecision;
+use wallpaper_pause::{AppAction, AppRule, PauseConfig, PauseDecision, Strategy};
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Args {
@@ -12,6 +13,8 @@ pub struct Args {
     pub no_wgpu: bool,
     pub scene: Option<PathBuf>,
     pub media: Option<PathBuf>,
+    pub config: Option<PathBuf>,
+    pub app_rules: Option<PathBuf>,
 }
 
 impl Args {
@@ -35,6 +38,20 @@ impl Args {
                     }
                     out.media = Some(PathBuf::from(path));
                 }
+                "--config" => {
+                    let path = args.next().ok_or("--config needs a file path")?;
+                    if path.starts_with("--") {
+                        return Err("--config needs a file path".into());
+                    }
+                    out.config = Some(PathBuf::from(path));
+                }
+                "--app-rules" => {
+                    let path = args.next().ok_or("--app-rules needs a file path")?;
+                    if path.starts_with("--") {
+                        return Err("--app-rules needs a file path".into());
+                    }
+                    out.app_rules = Some(PathBuf::from(path));
+                }
                 "--run-for-seconds" => {
                     let secs = args
                         .next()
@@ -49,6 +66,119 @@ impl Args {
             return Err("--scene and --media cannot be used together".into());
         }
         Ok(out)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+enum ConfigAlgorithm {
+    Foreground,
+    AllProcess,
+    Direct3d,
+    #[default]
+    Grid,
+    Off,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConfigFile {
+    #[serde(default)]
+    pause_algorithm: ConfigAlgorithm,
+    #[serde(default = "default_true")]
+    battery_pause: bool,
+    #[serde(default = "default_poll_ms")]
+    poll_interval_ms: u32,
+}
+
+impl Default for ConfigFile {
+    fn default() -> Self {
+        Self {
+            pause_algorithm: ConfigAlgorithm::default(),
+            battery_pause: true,
+            poll_interval_ms: default_poll_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AppRulesFile {
+    #[serde(default)]
+    rules: Vec<AppRuleFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AppRuleFile {
+    path: String,
+    rule: String,
+}
+
+#[derive(Debug)]
+pub struct LoadedPauseConfig {
+    pub config: PauseConfig,
+    pub enabled: bool,
+    pub poll_interval: Duration,
+}
+
+pub fn load_pause_config(args: &Args) -> Result<LoadedPauseConfig, String> {
+    let file = match args.config.as_deref() {
+        Some(path) => {
+            let contents = std::fs::read_to_string(path)
+                .map_err(|error| format!("could not read config {}: {error}", path.display()))?;
+            toml::from_str::<ConfigFile>(&contents)
+                .map_err(|error| format!("could not parse config {}: {error}", path.display()))?
+        }
+        None => ConfigFile::default(),
+    };
+    let strategy = pause_strategy(file.pause_algorithm);
+    let app_rules = match args.app_rules.as_deref() {
+        Some(path) => {
+            let contents = std::fs::read_to_string(path)
+                .map_err(|error| format!("could not read app rules {}: {error}", path.display()))?;
+            let parsed = toml::from_str::<AppRulesFile>(&contents).map_err(|error| {
+                format!("could not parse app rules {}: {error}", path.display())
+            })?;
+            parsed
+                .rules
+                .into_iter()
+                .filter_map(|rule| {
+                    let app_name = rule.path.rsplit(['\\', '/']).next()?.to_owned();
+                    let action = match rule.rule.as_str() {
+                        "pause" => AppAction::Pause,
+                        "ignore" => AppAction::Ignore,
+                        _ => return None,
+                    };
+                    Some(AppRule { app_name, action })
+                })
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    Ok(LoadedPauseConfig {
+        config: PauseConfig {
+            strategy,
+            battery_pause: file.battery_pause,
+            app_rules,
+            ..PauseConfig::default()
+        },
+        enabled: file.pause_algorithm != ConfigAlgorithm::Off,
+        poll_interval: Duration::from_millis(u64::from(file.poll_interval_ms.clamp(50, 10_000))),
+    })
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_poll_ms() -> u32 {
+    250
+}
+
+fn pause_strategy(algorithm: ConfigAlgorithm) -> Strategy {
+    match algorithm {
+        ConfigAlgorithm::Foreground => Strategy::ForegroundProcess,
+        ConfigAlgorithm::AllProcess => Strategy::AllProcess,
+        ConfigAlgorithm::Direct3d => Strategy::GameMode,
+        ConfigAlgorithm::Grid | ConfigAlgorithm::Off => Strategy::Grid,
     }
 }
 
@@ -93,6 +223,9 @@ mod tests {
         assert!(args.no_wgpu);
         let args = parse(&["--media", "wallpapers/loop.gif"]).unwrap();
         assert_eq!(args.media, Some(PathBuf::from("wallpapers/loop.gif")));
+        let args = parse(&["--config", "config.toml", "--app-rules", "app_rules.toml"]).unwrap();
+        assert_eq!(args.config, Some(PathBuf::from("config.toml")));
+        assert_eq!(args.app_rules, Some(PathBuf::from("app_rules.toml")));
         assert!(parse(&["--scene"]).is_err());
         assert!(parse(&["--media"]).is_err());
         assert!(parse(&["--media", "--no-wgpu"]).is_err());
@@ -108,5 +241,56 @@ mod tests {
         assert!(!is_paused(&decision, "A"));
         assert!(is_paused(&PauseDecision::PauseAll, "A"));
         assert!(!is_paused(&PauseDecision::PlayAll, "A"));
+    }
+
+    #[test]
+    fn config_algorithm_maps_to_pause_strategy() {
+        let cases = [
+            (ConfigAlgorithm::Grid, Strategy::Grid),
+            (ConfigAlgorithm::Foreground, Strategy::ForegroundProcess),
+            (ConfigAlgorithm::AllProcess, Strategy::AllProcess),
+            (ConfigAlgorithm::Direct3d, Strategy::GameMode),
+        ];
+        for (algorithm, expected) in cases {
+            assert_eq!(pause_strategy(algorithm), expected);
+        }
+    }
+
+    #[test]
+    fn loads_config_and_app_rules_from_files() {
+        let root =
+            std::env::temp_dir().join(format!("wallpaper-host-config-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("config.toml");
+        let rules_path = root.join("app_rules.toml");
+        std::fs::write(
+            &config_path,
+            r#"pause_algorithm = "direct3d"
+battery_pause = false
+poll_interval_ms = 777
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &rules_path,
+            r#"[[rules]]
+path = "C:\\Games\\game.exe"
+rule = "pause"
+"#,
+        )
+        .unwrap();
+        let loaded = load_pause_config(&Args {
+            config: Some(config_path),
+            app_rules: Some(rules_path),
+            ..Args::default()
+        })
+        .unwrap();
+        assert_eq!(loaded.config.strategy, Strategy::GameMode);
+        assert!(!loaded.config.battery_pause);
+        assert_eq!(loaded.poll_interval, Duration::from_millis(777));
+        assert_eq!(loaded.config.app_rules.len(), 1);
+        assert_eq!(loaded.config.app_rules[0].app_name, "game.exe");
+        assert_eq!(loaded.config.app_rules[0].action, AppAction::Pause);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

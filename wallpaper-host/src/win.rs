@@ -1,12 +1,13 @@
 //! Window creation, placement, message pump, render loop and GDI fallback.
 
 use crate::logic::{self, Args};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use wallpaper_backend::backend::windows::{RealWin32, WindowsBackend};
 use wallpaper_backend::backend::{
     AttachOutcome, DesktopBackend, Hwnd, Layout, ShellTree, SurfaceHandle,
 };
-use wallpaper_pause::{adapter, evaluate, PauseConfig, Snapshot};
+use wallpaper_pause::{adapter, evaluate, Snapshot};
 use wallpaper_render::{
     builtin_gradient, load_scene_package, MediaDecoder, MediaFrame, RenderError, Renderer,
 };
@@ -21,10 +22,13 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging as wm;
 
 const FRAME: Duration = Duration::from_millis(16);
-const EVALUATE_EVERY: Duration = Duration::from_millis(250);
 /// Consecutive failed frames (about a second) before giving up on wgpu.
 const MAX_RENDER_FAILURES: u32 = 60;
 const CLASS: PCWSTR = w!("RustyEngineWallpaper");
+pub(crate) const WM_APP_PAUSE: u32 = wm::WM_APP + 1;
+pub(crate) const WM_APP_RESUME: u32 = wm::WM_APP + 2;
+pub(crate) const WM_APP_QUIT: u32 = wm::WM_APP + 3;
+static MANUAL_PAUSE: AtomicBool = AtomicBool::new(false);
 
 // SAFETY (all blocks below): handles are owned by this thread or checked by the
 // callee, and every pointer passed outlives its call.
@@ -39,6 +43,18 @@ const _: () = {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        WM_APP_PAUSE => {
+            MANUAL_PAUSE.store(true, Ordering::Relaxed);
+            LRESULT(0)
+        }
+        WM_APP_RESUME => {
+            MANUAL_PAUSE.store(false, Ordering::Relaxed);
+            LRESULT(0)
+        }
+        WM_APP_QUIT => {
+            unsafe { wm::PostQuitMessage(0) };
+            LRESULT(0)
+        }
         // The render loop owns every pixel.
         wm::WM_ERASEBKGND => LRESULT(1),
         wm::WM_DESTROY => {
@@ -321,6 +337,11 @@ fn log_candidates(snapshot: &Snapshot, display: &str) {
 }
 
 pub fn run(args: &Args) -> Result<(), String> {
+    let loaded = logic::load_pause_config(args)?;
+    let config = loaded.config;
+    let pause_enabled = loaded.enabled;
+    let evaluate_every = loaded.poll_interval;
+    tracing::info!(strategy = ?config.strategy, enabled = pause_enabled, "pause configuration loaded");
     let window = Window::create()?;
 
     let backend = WindowsBackend::new(RealWin32);
@@ -361,12 +382,9 @@ pub fn run(args: &Args) -> Result<(), String> {
     };
     let mut failures = 0u32;
 
-    let config = PauseConfig {
-        battery_pause: true,
-        ..PauseConfig::default()
-    };
     let mut paused = None;
     let mut last_eval: Option<Instant> = None;
+    let mut was_manual_paused = false;
     let mut frames = 0u64;
 
     // Time the run from here, so slow start-up (first wgpu init) does not use it up.
@@ -375,11 +393,23 @@ pub fn run(args: &Args) -> Result<(), String> {
         if args.run_for.is_some_and(|limit| started.elapsed() >= limit) {
             break;
         }
+        let manual_pause = MANUAL_PAUSE.load(Ordering::Relaxed);
+        if manual_pause {
+            paused = Some(true);
+        } else if was_manual_paused {
+            // Re-evaluate immediately after a user resume.
+            last_eval = None;
+        }
+        was_manual_paused = manual_pause;
         let frame_start = Instant::now();
-        if last_eval.is_none_or(|at| at.elapsed() >= EVALUATE_EVERY) {
+        if last_eval.is_none_or(|at| at.elapsed() >= evaluate_every) {
             let snapshot = adapter::collect_snapshot();
-            let decision = evaluate(&snapshot, &config);
-            let now = logic::is_paused(&decision, &monitor);
+            let now = if pause_enabled {
+                let decision = evaluate(&snapshot, &config);
+                logic::is_paused(&decision, &monitor)
+            } else {
+                false
+            } || MANUAL_PAUSE.load(Ordering::Relaxed);
             if paused != Some(now) {
                 tracing::info!("pause decision: paused={now} display={monitor}");
                 log_candidates(&snapshot, &monitor);

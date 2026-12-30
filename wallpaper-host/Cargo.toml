@@ -7,6 +7,8 @@ edition = "2021"
 wallpaper-pause = { path = "../wallpaper-pause" }
 tracing = { workspace = true }
 tracing-subscriber = "0.3"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 wallpaper-backend = { path = "../wallpaper-backend" }

@@ -6,11 +6,13 @@
 | `wallpaper-pause` | `evaluate(Snapshot, PauseConfig)`, plus the Win32 snapshot adapter |
 | `wallpaper-render` | Animated WGSL gradient through wgpu (DX12) |
 | `wallpaper-host` | Binary: creates a window, attaches it, renders, pauses |
+| `wallpaper-ui` / `rusty-wallpaper` | Windows tray, wallpaper library and settings app |
 
 ```
 cargo test --workspace
 cargo run -p wallpaper-host -- --run-for-seconds 10 --debug   # Windows only
 cargo run -p wallpaper-host -- --no-wgpu                       # force GDI
+cargo run -p rusty-wallpaper -- --settings                    # Windows UI
 ```
 
 ## Rendering
@@ -28,7 +30,15 @@ the desktop. Check that by eye.
 
 - One window on the primary display. Its pause state follows that display.
 - Explorer restart recovery is not wired in: the host exits with an error.
-- Config is hardcoded: defaults plus `battery_pause`.
+- Configuration and pause rules are stored under `%APPDATA%\RustyWallpaper` as
+  `config.toml` and `app_rules.toml`; media and scene packages live in its
+  `wallpapers` and `scenes` subdirectories.
+- Launching `rusty-wallpaper.exe` twice currently creates two tray icons.
+- The Start on Boot checkbox is stored in config, but the Windows login registry
+  entry is not written yet. Mute is also a placeholder because the renderer has
+  no audio output.
+- Pause config changes restart the wallpaper host so the new settings take
+  effect. There is no named-pipe hot reload.
 - Remote sessions are polled with `GetSystemMetrics(SM_REMOTESESSION)`. The spec
   says Lively tracks session transitions as events.
 - `PauseConfig::default()` turns on `fullscreen_pause` only; the spec gives no

@@ -45,9 +45,29 @@ jobs:
       - name: Build release
         run: cargo build --release --workspace
 
-      - name: Upload wallpaper-host.exe
+      - name: Bundle app
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path bundle/RustyWallpaper | Out-Null
+          Copy-Item target/release/rusty-wallpaper.exe bundle/RustyWallpaper/
+          Copy-Item target/release/wallpaper-host.exe bundle/RustyWallpaper/
+          Copy-Item -Recurse scenes bundle/RustyWallpaper/scenes
+          @"
+          RustyWallpaper - Lightweight live wallpaper for Windows 11
+          -----------------------------------------------------------
+          1. Run rusty-wallpaper.exe
+          2. Pick a wallpaper in the Library tab and click Apply
+          3. Right-click the tray icon to pause, change wallpaper, or quit
+          Config is saved in %APPDATA%\RustyWallpaper\
+          "@ | Out-File -Encoding utf8 bundle/RustyWallpaper/README.txt
+
+      - name: Create zip
+        shell: pwsh
+        run: Compress-Archive -Path bundle/RustyWallpaper -DestinationPath RustyWallpaper-windows.zip -Force
+
+      - name: Upload app bundle
         uses: actions/upload-artifact@v4
         with:
-          name: wallpaper-host-windows
-          path: target/release/wallpaper-host.exe
+          name: RustyWallpaper-windows
+          path: RustyWallpaper-windows.zip
           if-no-files-found: error

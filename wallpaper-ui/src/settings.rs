@@ -1,7 +1,7 @@
 use crate::config::{AppRule, AppRuleType, AppRules, Config, PauseAlgorithm};
 use crate::core::{Command, Status};
 use crate::library::{
-    add_web_url, import_local, remove_web_url, scan_library, LibraryItem, MediaType,
+    add_web_url, import_local, remove_web_url, scan_all_library_items, LibraryItem, MediaType,
 };
 use crate::theme;
 use crate::tray::TrayMenuState;
@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 
 pub(crate) enum UiEvent {
-    OpenSettings { focus_wallpaper: bool },
+    OpenLibrary,
+    OpenGeneral,
     Core(Command),
     Quit,
 }
@@ -21,7 +22,9 @@ pub(crate) struct SettingsLaunch {
     pub config_path: PathBuf,
     pub rules_path: PathBuf,
     pub library_dir: PathBuf,
+    pub scene_dir: PathBuf,
     pub items: Vec<LibraryItem>,
+    pub show_settings: bool,
     pub command_tx: Sender<Command>,
     pub status_rx: Receiver<Status>,
     pub ui_rx: Receiver<UiEvent>,
@@ -33,6 +36,7 @@ pub(crate) struct SettingsApp {
     rules: Vec<AppRule>,
     wallpaper_text: String,
     library_dir: PathBuf,
+    scene_dir: PathBuf,
     items: Vec<LibraryItem>,
     selected_path: Option<PathBuf>,
     search: String,
@@ -51,7 +55,6 @@ pub(crate) struct SettingsApp {
     config_path: PathBuf,
     rules_path: PathBuf,
     tray_menu: TrayMenuState,
-    focus_wallpaper: bool,
     quitting: bool,
 }
 
@@ -94,11 +97,16 @@ impl SettingsApp {
             rules: launch.rules,
             wallpaper_text,
             library_dir: launch.library_dir,
+            scene_dir: launch.scene_dir,
             items: launch.items,
             selected_path,
             search: String::new(),
             filter: MediaFilter::All,
-            page: Page::Library,
+            page: if launch.show_settings {
+                Page::Settings
+            } else {
+                Page::Library
+            },
             settings_section: SettingsSection::General,
             show_add: false,
             add_url: String::new(),
@@ -112,7 +120,6 @@ impl SettingsApp {
             config_path: launch.config_path,
             rules_path: launch.rules_path,
             tray_menu: launch.tray_menu,
-            focus_wallpaper: false,
             quitting: false,
         }
     }
@@ -146,9 +153,14 @@ impl SettingsApp {
     }
 
     fn import_path(&mut self, path: PathBuf) {
-        match import_local(&path, &self.library_dir) {
+        let destination = if path.is_dir() {
+            &self.scene_dir
+        } else {
+            &self.library_dir
+        };
+        match import_local(&path, destination) {
             Ok(imported) => {
-                self.items = scan_library(&self.library_dir, self.config.wallpaper.as_deref());
+                self.items = scan_all_library_items(self.config.wallpaper.as_deref());
                 self.selected_path = Some(imported);
                 self.page = Page::Library;
                 self.show_add = false;
@@ -201,13 +213,13 @@ impl SettingsApp {
                 }
             })
             .collect();
-        let dir = self.library_dir.join(&safe_name);
+        let dir = self.scene_dir.join(&safe_name);
         let result = std::fs::create_dir_all(&dir)
             .and_then(|_| std::fs::write(dir.join("manifest.toml"), format!("[scene]\nname = {:?}\ntype = \"shader\"\n\n[params]\nspeed = 1.0\nhue = 210.0\n", name)))
             .and_then(|_| std::fs::write(dir.join("shader.wgsl"), STARTER_SHADER));
         match result {
             Ok(()) => {
-                self.items = scan_library(&self.library_dir, self.config.wallpaper.as_deref());
+                self.items = scan_all_library_items(self.config.wallpaper.as_deref());
                 self.selected_path = Some(dir);
                 self.page = Page::Library;
                 self.show_add = false;
@@ -508,6 +520,7 @@ impl SettingsApp {
                     ui.heading("General");
                     ui.checkbox(&mut self.config.start_on_boot, "Start RustyEngine at login");
                     ui.checkbox(&mut self.config.mute, "Mute wallpaper audio");
+                    ui.label("Audio mute is ready for renderer audio support.");
                     ui.label("Library folder: ")
                         .on_hover_text(self.library_dir.display().to_string());
                 }
@@ -515,13 +528,15 @@ impl SettingsApp {
                     ui.heading("Wallpaper");
                     ui.label("Active wallpaper");
                     ui.horizontal(|ui| {
-                        let response = ui.text_edit_singleline(&mut self.wallpaper_text);
-                        if self.focus_wallpaper {
-                            response.request_focus();
-                            self.focus_wallpaper = false;
-                        }
+                        ui.text_edit_singleline(&mut self.wallpaper_text);
                         if ui.button("Browse…").clicked() {
-                            if let Some(path) = rfd::FileDialog::new().pick_file() {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter(
+                                    "Media",
+                                    &["mp4", "mkv", "webm", "gif", "png", "jpg", "jpeg", "webp"],
+                                )
+                                .pick_file()
+                            {
                                 self.wallpaper_text = path.display().to_string();
                             }
                         }
@@ -540,14 +555,30 @@ impl SettingsApp {
     fn performance(&mut self, ui: &mut egui::Ui) {
         ui.heading("Pause algorithm");
         for (algorithm, label) in [
-            (PauseAlgorithm::Foreground, "Foreground Process"),
-            (PauseAlgorithm::AllProcess, "All Process"),
-            (PauseAlgorithm::Direct3d, "Direct3D (Game Mode)"),
-            (PauseAlgorithm::Grid, "Grid"),
-            (PauseAlgorithm::Off, "Off"),
+            (
+                PauseAlgorithm::Grid,
+                "Grid — pause when 95% of the screen is covered",
+            ),
+            (
+                PauseAlgorithm::Foreground,
+                "Foreground Process — pause when the foreground window covers the screen",
+            ),
+            (
+                PauseAlgorithm::AllProcess,
+                "All Process — pause when any single window covers the screen",
+            ),
+            (
+                PauseAlgorithm::Direct3d,
+                "Direct3D (GameMode) — pause during exclusive fullscreen D3D",
+            ),
+            (PauseAlgorithm::Off, "Off — never auto-pause"),
         ] {
             ui.radio_value(&mut self.config.pause_algorithm, algorithm, label);
         }
+        ui.checkbox(
+            &mut self.config.battery_pause,
+            "Pause when running on battery",
+        );
         let mut smoothing = (self.config.pause_smoothing.clamp(0.0, 0.3) * 100.0).round() as u32;
         if ui
             .add(egui::Slider::new(&mut smoothing, 0..=30).text("Pause smoothing"))
@@ -612,14 +643,14 @@ impl eframe::App for SettingsApp {
         }
         while let Ok(event) = self.ui_rx.try_recv() {
             match event {
-                UiEvent::OpenSettings { focus_wallpaper } => {
+                UiEvent::OpenLibrary => {
+                    self.page = Page::Library;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                UiEvent::OpenGeneral => {
                     self.page = Page::Settings;
-                    self.settings_section = if focus_wallpaper {
-                        SettingsSection::Wallpaper
-                    } else {
-                        SettingsSection::General
-                    };
-                    self.focus_wallpaper = focus_wallpaper;
+                    self.settings_section = SettingsSection::General;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
@@ -637,12 +668,29 @@ impl eframe::App for SettingsApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
+        egui::TopBottomPanel::top("title_header")
+            .frame(theme::side(theme::PANEL))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("RustyWallpaper").strong());
+                    let color = match &self.status {
+                        Status::Playing { .. } => egui::Color32::from_rgb(92, 190, 112),
+                        Status::Paused { .. } => egui::Color32::from_rgb(230, 184, 66),
+                        Status::Failed { .. } => egui::Color32::from_rgb(222, 82, 75),
+                        Status::Stopped | Status::GameModeExit => egui::Color32::from_gray(128),
+                    };
+                    let (dot, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4.0, color);
+                    ui.label(status_text(&self.status));
+                });
+            });
         egui::SidePanel::left("navigation")
             .exact_width(176.0)
             .resizable(false)
             .frame(theme::side(theme::PANEL))
             .show(ctx, |ui| {
-                ui.label(egui::RichText::new("RustyEngine").size(18.0).strong());
+                ui.label(egui::RichText::new("RustyWallpaper").size(18.0).strong());
                 ui.add_space(16.0);
                 for (page, label) in [(Page::Library, "Library"), (Page::Settings, "Settings")] {
                     let item = egui::SelectableLabel::new(self.page == page, label);
@@ -696,8 +744,14 @@ fn can_apply(media_type: MediaType) -> bool {
 fn status_text(status: &Status) -> String {
     match status {
         Status::Stopped => "Stopped".into(),
-        Status::Playing { .. } => "Running · playing".into(),
-        Status::Paused { reason } => format!("Running · paused ({reason})"),
+        Status::Playing { scene } => {
+            let name = scene
+                .file_name()
+                .unwrap_or(scene.as_os_str())
+                .to_string_lossy();
+            format!("Playing — {name}")
+        }
+        Status::Paused { reason } => format!("Paused ({reason})"),
         Status::GameModeExit => "Stopped · game-mode process exited".into(),
         Status::Failed { reason } => format!("Could not apply · {reason}"),
     }
