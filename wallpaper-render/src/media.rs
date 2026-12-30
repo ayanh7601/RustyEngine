@@ -172,6 +172,7 @@ struct VideoDecoder {
     reader: windows::Win32::Media::MediaFoundation::IMFSourceReader,
     width: u32,
     height: u32,
+    bottom_up: bool,
 }
 
 impl VideoDecoder {
@@ -191,11 +192,12 @@ impl VideoDecoder {
             }
         }
         match Self::create_reader(path) {
-            Ok((reader, width, height)) => Ok(Self {
+            Ok((reader, width, height, bottom_up)) => Ok(Self {
                 path: path.to_path_buf(),
                 reader,
                 width,
                 height,
+                bottom_up,
             }),
             Err(error) => {
                 unsafe {
@@ -214,20 +216,32 @@ impl VideoDecoder {
             windows::Win32::Media::MediaFoundation::IMFSourceReader,
             u32,
             u32,
+            bool,
         ),
         MediaError,
     > {
         use std::os::windows::ffi::OsStrExt;
         use windows::core::PCWSTR;
         use windows::Win32::Media::MediaFoundation::{
-            MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Video, MFVideoFormat_RGB32,
-            MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+            MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Video,
+            MFVideoFormat_RGB32, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
+            MF_MT_SUBTYPE, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+            MF_SOURCE_READER_FIRST_VIDEO_STREAM,
         };
 
         let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         wide.push(0);
         let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-        let reader = unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None) }
+        // Without video processing the reader cannot convert the decoder's
+        // YUV output to RGB32, and SetCurrentMediaType fails (0xC00D36B4).
+        let mut attributes = None;
+        unsafe { MFCreateAttributes(&mut attributes, 1) }
+            .map_err(|error| foundation_error("creating reader attributes", error))?;
+        let attributes = attributes
+            .ok_or_else(|| MediaError::Foundation("no reader attributes".into()))?;
+        unsafe { attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1) }
+            .map_err(|error| foundation_error("enabling video processing", error))?;
+        let reader = unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attributes) }
             .map_err(|error| foundation_error("opening video", error))?;
         let media_type = unsafe { MFCreateMediaType() }
             .map_err(|error| foundation_error("creating video output type", error))?;
@@ -253,7 +267,10 @@ impl VideoDecoder {
                 "invalid video dimensions {width}x{height}"
             )));
         }
-        Ok((reader, width, height))
+        // A negative stride means the rows are stored bottom-up.
+        let bottom_up = unsafe { current.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
+            .is_ok_and(|stride| (stride as i32) < 0);
+        Ok((reader, width, height, bottom_up))
     }
 
     fn next_frame(&mut self) -> Result<Option<MediaFrame>, MediaError> {
@@ -270,7 +287,8 @@ impl VideoDecoder {
                     .map_err(|error| foundation_error("decoding video frame", error))?;
             }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                (self.reader, self.width, self.height) = Self::create_reader(&self.path)?;
+                (self.reader, self.width, self.height, self.bottom_up) =
+                    Self::create_reader(&self.path)?;
                 continue;
             }
             let Some(sample) = sample else {
@@ -291,6 +309,10 @@ impl VideoDecoder {
                 let mut bgra = source.to_vec();
                 for pixel in bgra.chunks_mut(4) {
                     pixel[3] = 255;
+                }
+                if self.bottom_up {
+                    let row = self.width as usize * 4;
+                    bgra = bgra.chunks(row).rev().flatten().copied().collect();
                 }
                 Some(bgra)
             } else {
