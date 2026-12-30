@@ -3,6 +3,7 @@ use crate::core::{Command, Status};
 use crate::library::{
     add_web_url, import_local, remove_web_url, scan_library, LibraryItem, MediaType,
 };
+use crate::theme;
 use crate::tray::TrayMenuState;
 use eframe::egui;
 use std::path::PathBuf;
@@ -34,13 +35,10 @@ pub(crate) struct SettingsApp {
     library_dir: PathBuf,
     items: Vec<LibraryItem>,
     selected_path: Option<PathBuf>,
-    previewing: Option<PathBuf>,
     search: String,
     filter: MediaFilter,
     page: Page,
     settings_section: SettingsSection,
-    display_mode: DisplayMode,
-    primary_selected: bool,
     show_add: bool,
     add_url: String,
     create_name: String,
@@ -60,7 +58,6 @@ pub(crate) struct SettingsApp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Library,
-    DisplaySetup,
     Settings,
 }
 
@@ -69,8 +66,6 @@ enum SettingsSection {
     General,
     Wallpaper,
     Performance,
-    System,
-    Screensaver,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,13 +75,6 @@ enum MediaFilter {
     Web,
     Scene,
     Image,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DisplayMode {
-    All,
-    Choose,
-    Span,
 }
 
 impl SettingsApp {
@@ -108,13 +96,10 @@ impl SettingsApp {
             library_dir: launch.library_dir,
             items: launch.items,
             selected_path,
-            previewing: None,
             search: String::new(),
             filter: MediaFilter::All,
             page: Page::Library,
             settings_section: SettingsSection::General,
-            display_mode: DisplayMode::All,
-            primary_selected: true,
             show_add: false,
             add_url: String::new(),
             create_name: String::new(),
@@ -261,19 +246,19 @@ impl SettingsApp {
 
     fn library_page(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.heading("Library");
+            theme::title(ui, "Library");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("＋ Add wallpaper").clicked() {
+                if ui.add(theme::primary("Add wallpaper")).clicked() {
                     self.show_add = true;
                     self.add_error = None;
                 }
-                ui.add_sized(
-                    [190.0, 28.0],
-                    egui::TextEdit::singleline(&mut self.search).hint_text("Search library"),
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .hint_text("Search library")
+                        .desired_width(200.0),
                 );
             });
         });
-        ui.add_space(8.0);
         ui.horizontal(|ui| {
             for (filter, label) in [
                 (MediaFilter::All, "All"),
@@ -284,179 +269,129 @@ impl SettingsApp {
             ] {
                 ui.selectable_value(&mut self.filter, filter, label);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label("Sort: A–Z");
-            });
         });
-        ui.separator();
+        ui.add_space(8.0);
 
         let items = self.visible_items();
         if items.is_empty() {
             ui.vertical_centered(|ui| {
-                ui.add_space(48.0);
-                ui.heading("Your library is empty");
-                ui.label("Import a local wallpaper or create a shader scene to get started.");
-                ui.add_space(8.0);
-                if ui.button("Add wallpaper").clicked() {
-                    self.show_add = true;
+                ui.add_space(72.0);
+                if self.items.is_empty() {
+                    ui.heading("Your library is empty");
+                    ui.label("Add a video, image or shader scene to get started.");
+                } else {
+                    ui.heading("No matching wallpapers");
+                    if ui.button("Clear search and filter").clicked() {
+                        self.search.clear();
+                        self.filter = MediaFilter::All;
+                    }
                 }
             });
             return;
         }
 
+        let columns = ((ui.available_width() / 232.0) as usize).max(1);
         egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Grid::new("library_grid")
-                .num_columns(3)
-                .spacing([12.0, 12.0])
-                .show(ui, |ui| {
-                    for (index, item) in items.iter().enumerate() {
+            for row in items.chunks(columns) {
+                ui.horizontal_top(|ui| {
+                    for item in row {
                         self.library_card(ui, item);
-                        if index % 3 == 2 {
-                            ui.end_row();
-                        }
                     }
                 });
+            }
         });
     }
 
     fn library_card(&mut self, ui: &mut egui::Ui, item: &LibraryItem) {
         let selected = self.selected_path.as_ref() == Some(&item.path);
-        egui::Frame::group(ui.style())
-            .stroke(if selected {
-                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(212, 112, 62))
-            } else {
-                ui.visuals().widgets.noninteractive.bg_stroke
-            })
-            .show(ui, |ui| {
-                ui.set_min_width(178.0);
-                let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(178.0, 96.0), egui::Sense::click());
-                let color = media_color(item.media_type);
-                ui.painter().rect_filled(rect, 7.0, color);
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    item.media_type.label(),
-                    egui::FontId::proportional(16.0),
-                    egui::Color32::WHITE,
+        let applied = self.config.wallpaper.as_ref() == Some(&item.path);
+        ui.vertical(|ui| {
+            ui.set_width(220.0);
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(220.0, 124.0), egui::Sense::click());
+            theme::art(
+                ui,
+                rect,
+                media_color(item.media_type),
+                item.media_type.label(),
+            );
+            if selected || response.hovered() || response.has_focus() {
+                let color = if selected { theme::ACCENT } else { theme::LINE };
+                ui.painter().rect_stroke(
+                    rect,
+                    8.0,
+                    egui::Stroke::new(2.0_f32, color),
+                    egui::StrokeKind::Outside,
                 );
-                if response.clicked() {
-                    self.selected_path = Some(item.path.clone());
+            }
+            if response.clicked() {
+                self.selected_path = Some(item.path.clone());
+            }
+            if response.double_clicked() && can_apply(item.media_type) {
+                self.apply(item.path.clone());
+            }
+            response.context_menu(|ui| {
+                if ui.button("Copy path").clicked() {
+                    ui.ctx().copy_text(item.path.display().to_string());
+                    ui.close_menu();
                 }
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(&item.title).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(item.media_type.label());
-                    });
-                });
-                let applied = self.config.wallpaper.as_ref() == Some(&item.path);
-                ui.label(if applied {
-                    "Applied · Primary display"
-                } else {
-                    "Local"
-                });
-                ui.horizontal(|ui| {
-                    if ui.small_button("Preview").clicked() {
-                        self.previewing = Some(item.path.clone());
-                        self.selected_path = Some(item.path.clone());
-                    }
-                    if ui
-                        .add_enabled(can_apply(item.media_type), egui::Button::new("Apply"))
-                        .clicked()
-                    {
-                        self.selected_path = Some(item.path.clone());
-                        self.apply(item.path.clone());
-                    }
-                    ui.menu_button("More", |ui| {
-                        if ui.button("Copy path").clicked() {
-                            ui.ctx().copy_text(item.path.display().to_string());
-                            ui.close_menu();
-                        }
-                        if ui.button("Remove from library…").clicked() {
-                            self.confirm_remove = Some(item.path.clone());
-                            ui.close_menu();
-                        }
-                    });
-                });
+                if ui.button("Remove from library").clicked() {
+                    self.confirm_remove = Some(item.path.clone());
+                    ui.close_menu();
+                }
             });
+            ui.add(egui::Label::new(egui::RichText::new(&item.title).strong()).truncate());
+            if applied {
+                ui.colored_label(theme::ACCENT, "Applied");
+            } else {
+                ui.weak(item.media_type.label());
+            }
+        });
     }
 
     fn details_pane(&mut self, ui: &mut egui::Ui) {
-        let Some(path) = self.selected_path.clone() else {
-            ui.heading("Details");
-            ui.label("Select a wallpaper to see details and display targets.");
+        let selected = self
+            .items
+            .iter()
+            .find(|item| Some(&item.path) == self.selected_path.as_ref())
+            .cloned();
+        let Some(item) = selected else {
+            ui.weak("Select a wallpaper to see its details.");
             return;
         };
-        let Some(item) = self.items.iter().find(|item| item.path == path).cloned() else {
-            return;
-        };
-        ui.heading("Details");
-        let (rect, _) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), 142.0),
-            egui::Sense::hover(),
+        let size = egui::vec2(ui.available_width(), 150.0);
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        theme::art(
+            ui,
+            rect,
+            media_color(item.media_type),
+            item.media_type.label(),
         );
-        ui.painter()
-            .rect_filled(rect, 8.0, media_color(item.media_type));
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            if self.previewing.as_ref() == Some(&item.path) {
-                "Previewing"
-            } else {
-                "Live preview"
-            },
-            egui::FontId::proportional(16.0),
-            egui::Color32::WHITE,
+        ui.heading(&item.title);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(item.path.display().to_string())
+                    .small()
+                    .weak(),
+            )
+            .wrap(),
         );
         ui.add_space(8.0);
-        ui.heading(&item.title);
-        ui.label(format!("{} · Local", item.media_type.label()));
         if !can_apply(item.media_type) {
-            ui.weak("This item type is not supported by the renderer yet.");
+            ui.weak("This type can't be applied yet.");
         }
-        ui.label(
-            egui::RichText::new(item.path.display().to_string())
-                .monospace()
-                .small(),
-        );
-        ui.separator();
-        ui.heading("Displays");
-        ui.radio_value(&mut self.display_mode, DisplayMode::All, "All displays");
-        ui.radio_value(
-            &mut self.display_mode,
-            DisplayMode::Choose,
-            "Choose displays",
-        );
-        ui.radio_value(
-            &mut self.display_mode,
-            DisplayMode::Span,
-            "Span across displays",
-        );
-        if self.display_mode == DisplayMode::Choose {
-            ui.checkbox(
-                &mut self.primary_selected,
-                "Display 1 · Primary · 1920 × 1080",
-            );
-        } else {
-            ui.label(match self.display_mode {
-                DisplayMode::All => "Apply target: all connected displays",
-                DisplayMode::Span => "Apply target: span across connected displays",
-                DisplayMode::Choose => unreachable!(),
-            });
+        if ui
+            .add_enabled(
+                can_apply(item.media_type),
+                theme::primary("Apply wallpaper"),
+            )
+            .clicked()
+        {
+            self.apply(item.path.clone());
         }
-        ui.separator();
-        ui.label("Resource estimate: available after engine integration");
-        ui.horizontal(|ui| {
-            if ui.button("Preview").clicked() {
-                self.previewing = Some(item.path.clone());
-            }
-            if ui
-                .add_enabled(can_apply(item.media_type), egui::Button::new("Apply"))
-                .clicked()
-            {
-                self.apply(item.path);
-            }
-        });
+        if ui.button("Remove from library").clicked() {
+            self.confirm_remove = Some(item.path);
+        }
     }
 
     fn add_dialog(&mut self, ctx: &egui::Context) {
@@ -554,45 +489,15 @@ impl SettingsApp {
             });
     }
 
-    fn display_setup(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Display setup");
-        ui.label("Choose where the selected wallpaper will be applied.");
-        ui.add_space(12.0);
-        ui.group(|ui| {
-            ui.heading("1 · Primary display");
-            ui.label("1920 × 1080 · Connected");
-            ui.checkbox(&mut self.primary_selected, "Include this display");
-            if let Some(path) = &self.config.wallpaper {
-                ui.label(format!("Current wallpaper: {}", path.display()));
-            } else {
-                ui.label("No wallpaper applied");
-            }
-        });
-        ui.add_space(12.0);
-        ui.radio_value(&mut self.display_mode, DisplayMode::All, "All displays");
-        ui.radio_value(
-            &mut self.display_mode,
-            DisplayMode::Choose,
-            "Choose displays",
-        );
-        ui.radio_value(
-            &mut self.display_mode,
-            DisplayMode::Span,
-            "Span across displays",
-        );
-        ui.label("Display discovery and live arrangement are part of engine integration.");
-    }
-
     fn settings_page(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Settings");
+        theme::title(ui, "Settings");
+        ui.add_space(8.0);
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 for (section, label) in [
                     (SettingsSection::General, "General"),
                     (SettingsSection::Wallpaper, "Wallpaper"),
                     (SettingsSection::Performance, "Performance"),
-                    (SettingsSection::System, "System"),
-                    (SettingsSection::Screensaver, "Screensaver"),
                 ] {
                     ui.selectable_value(&mut self.settings_section, section, label);
                 }
@@ -603,7 +508,6 @@ impl SettingsApp {
                     ui.heading("General");
                     ui.checkbox(&mut self.config.start_on_boot, "Start RustyEngine at login");
                     ui.checkbox(&mut self.config.mute, "Mute wallpaper audio");
-                    ui.label("Theme: Dark graphite");
                     ui.label("Library folder: ")
                         .on_hover_text(self.library_dir.display().to_string());
                 }
@@ -622,26 +526,12 @@ impl SettingsApp {
                             }
                         }
                     });
-                    ui.label("Apply affects: ")
-                        .on_hover_text(display_target_text(
-                            self.display_mode,
-                            self.primary_selected,
-                        ));
                 }
                 SettingsSection::Performance => self.performance(ui),
-                SettingsSection::System => {
-                    ui.heading("System");
-                    ui.label("Desktop integration is managed by the RustyEngine core.");
-                    ui.label("No elevated system changes are needed for this UI slice.");
-                }
-                SettingsSection::Screensaver => {
-                    ui.heading("Screensaver");
-                    ui.label("Screensaver support is not part of this slice.");
-                }
             });
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Save settings").clicked() {
+            if ui.add(theme::primary("Save settings")).clicked() {
                 self.save();
             }
         });
@@ -748,45 +638,35 @@ impl eframe::App for SettingsApp {
         }
 
         egui::SidePanel::left("navigation")
-            .exact_width(158.0)
+            .exact_width(176.0)
+            .resizable(false)
+            .frame(theme::side(theme::PANEL))
             .show(ctx, |ui| {
-                ui.heading("RustyEngine");
+                ui.label(egui::RichText::new("RustyEngine").size(18.0).strong());
                 ui.add_space(16.0);
-                for (page, label) in [
-                    (Page::Library, "Library"),
-                    (Page::DisplaySetup, "Display setup"),
-                    (Page::Settings, "Settings"),
-                ] {
-                    if ui.selectable_label(self.page == page, label).clicked() {
+                for (page, label) in [(Page::Library, "Library"), (Page::Settings, "Settings")] {
+                    let item = egui::SelectableLabel::new(self.page == page, label);
+                    if ui.add_sized([ui.available_width(), 34.0], item).clicked() {
                         self.page = page;
                     }
                 }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    ui.label("About RustyEngine");
-                    ui.label("Help");
-                });
             });
-
         if self.page == Page::Library && ctx.screen_rect().width() >= 900.0 {
             egui::SidePanel::right("details")
                 .resizable(true)
                 .default_width(282.0)
+                .frame(theme::side(theme::PANEL))
                 .show(ctx, |ui| self.details_pane(ui));
         }
         egui::TopBottomPanel::bottom("status_strip").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(status_text(&self.status));
-                ui.separator();
-                ui.label("1 display");
-                ui.separator();
-                ui.label("Core stub · resource use pending");
+            ui.label(status_text(&self.status));
+        });
+        egui::CentralPanel::default()
+            .frame(theme::side(theme::BG))
+            .show(ctx, |ui| match self.page {
+                Page::Library => self.library_page(ui),
+                Page::Settings => self.settings_page(ui),
             });
-        });
-        egui::CentralPanel::default().show(ctx, |ui| match self.page {
-            Page::Library => self.library_page(ui),
-            Page::DisplaySetup => self.display_setup(ui),
-            Page::Settings => self.settings_page(ui),
-        });
         self.add_dialog(ctx);
         self.confirm_remove_dialog(ctx);
         if self.quitting {
@@ -811,15 +691,6 @@ fn can_apply(media_type: MediaType) -> bool {
         media_type,
         MediaType::Scene | MediaType::Video | MediaType::Image
     )
-}
-
-fn display_target_text(mode: DisplayMode, primary_selected: bool) -> &'static str {
-    match mode {
-        DisplayMode::All => "All connected displays",
-        DisplayMode::Choose if primary_selected => "Display 1 · Primary",
-        DisplayMode::Choose => "No displays selected",
-        DisplayMode::Span => "Span across connected displays",
-    }
 }
 
 fn status_text(status: &Status) -> String {

@@ -7,6 +7,8 @@ mod runtime;
 #[cfg(windows)]
 mod settings;
 #[cfg(windows)]
+mod theme;
+#[cfg(windows)]
 mod tray;
 
 pub use config::{AppRule, AppRuleType, AppRules, Config, PauseAlgorithm};

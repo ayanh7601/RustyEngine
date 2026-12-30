@@ -165,7 +165,7 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
         "RustyEngine",
         native_options,
         Box::new(move |creation_context| {
-            creation_context.egui_ctx.set_visuals(egui::Visuals::dark());
+            crate::theme::apply(&creation_context.egui_ctx);
             Ok(Box::new(app))
         }),
     );
