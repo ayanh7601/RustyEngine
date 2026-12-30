@@ -1,5 +1,6 @@
 use crate::config::AppRules;
 use crate::core::{Command, Status};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -9,6 +10,8 @@ use windows::core::w;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging as wm;
 
+/// Stops Windows opening a console window for the host.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const HOST_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const WM_APP_PAUSE: u32 = wm::WM_APP + 1;
 const WM_APP_RESUME: u32 = wm::WM_APP + 2;
@@ -128,7 +131,7 @@ fn run(
                                 Status::Stopped
                             } else {
                                 Status::Failed {
-                                    reason: format!("wallpaper-host exited with {exit}"),
+                                    reason: exit_reason(exit, &config_path),
                                 }
                             };
                             let _ = status_tx.send(status.clone());
@@ -215,6 +218,17 @@ fn start_host(scene: &Path, config_path: &Path, rules_path: &Path) -> Result<Chi
         ));
     }
 
+    let log_path = host_log(config_path);
+    if let Some(dir) = log_path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|error| format!("could not create log folder: {error}"))?;
+    }
+    let log = std::fs::File::create(&log_path)
+        .map_err(|error| format!("could not create {}: {error}", log_path.display()))?;
+    let log_errors = log
+        .try_clone()
+        .map_err(|error| format!("could not open host log: {error}"))?;
+
     ProcessCommand::new(&host)
         .arg(if is_scene { "--scene" } else { "--media" })
         .arg(scene)
@@ -223,10 +237,25 @@ fn start_host(scene: &Path, config_path: &Path, rules_path: &Path) -> Result<Chi
         .arg("--app-rules")
         .arg(rules_path)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
+        // The host logs to stdout; keep it so failures can be read.
+        .stdout(log)
+        .stderr(log_errors)
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|error| format!("could not launch {}: {error}", host.display()))
+}
+
+fn host_log(config_path: &Path) -> PathBuf {
+    config_path.with_file_name("wallpaper-host.log")
+}
+
+/// The exit status plus the host's last error line, if it logged one.
+fn exit_reason(exit: std::process::ExitStatus, config_path: &Path) -> String {
+    let log = std::fs::read_to_string(host_log(config_path)).unwrap_or_default();
+    match log.lines().rev().find(|line| line.contains("ERROR")) {
+        Some(line) => format!("wallpaper-host exited with {exit}: {line}"),
+        None => format!("wallpaper-host exited with {exit}"),
+    }
 }
 
 fn stop_child(child: &mut Option<Child>) {
