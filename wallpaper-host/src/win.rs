@@ -71,7 +71,7 @@ struct Window(HWND);
 impl Window {
     /// Visible from creation. A tool window, so the evaluator ignores it even
     /// if it is still top-level.
-    fn create() -> Result<Self, String> {
+    fn create(layered: bool) -> Result<Self, String> {
         let instance = unsafe { GetModuleHandleW(None) }.map_err(|e| e.to_string())?;
         let class = wm::WNDCLASSW {
             lpfnWndProc: Some(wndproc),
@@ -84,7 +84,13 @@ impl Window {
         }
         let hwnd = unsafe {
             wm::CreateWindowExW(
-                wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE,
+                wm::WS_EX_TOOLWINDOW
+                    | wm::WS_EX_NOACTIVATE
+                    | if layered {
+                        wm::WS_EX_LAYERED
+                    } else {
+                        wm::WINDOW_EX_STYLE::default()
+                    },
                 CLASS,
                 w!("RustyEngine wallpaper"),
                 wm::WS_POPUP | wm::WS_VISIBLE,
@@ -99,7 +105,12 @@ impl Window {
             )
         }
         .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
-        Ok(Self(hwnd))
+        let window = Self(hwnd);
+        if layered {
+            unsafe { wm::SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, wm::LWA_ALPHA) }
+                .map_err(|e| format!("SetLayeredWindowAttributes failed: {e}"))?;
+        }
+        Ok(window)
     }
 
     fn exists(&self) -> bool {
@@ -342,7 +353,9 @@ pub fn run(args: &Args) -> Result<(), String> {
     let pause_enabled = loaded.enabled;
     let evaluate_every = loaded.poll_interval;
     tracing::info!(strategy = ?config.strategy, enabled = pause_enabled, "pause configuration loaded");
-    let window = Window::create()?;
+    // On the raised desktop (Windows 11 24H2+), GDI painting only shows in a
+    // layered child. Media is always painted with GDI.
+    let window = Window::create(args.media.is_some() || args.no_wgpu)?;
 
     let backend = WindowsBackend::new(RealWin32);
     let surface = SurfaceHandle::from_raw(Hwnd(window.0 .0 as isize));

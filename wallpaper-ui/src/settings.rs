@@ -478,6 +478,9 @@ impl SettingsApp {
                     "Remove {} from the library? The source file will be kept.",
                     path.display()
                 ));
+                if let Some(error) = &self.add_error {
+                    ui.label(error);
+                }
                 ui.horizontal(|ui| {
                     if ui.button("Remove").clicked() {
                         if item_is_web_url(&path) {
@@ -486,6 +489,18 @@ impl SettingsApp {
                             {
                                 self.add_error =
                                     Some(format!("Could not remove web wallpaper: {error}"));
+                            }
+                        }
+                        if self.config.wallpaper.as_ref() == Some(&path) {
+                            self.wallpaper_text.clear();
+                            self.save();
+                            let _ = self.command_tx.send(Command::StopWallpaper);
+                        }
+                        // Delete the library's own copy, or the next rescan lists it again.
+                        if path.parent() == Some(self.library_dir.as_path()) {
+                            if let Err(error) = remove_library_file(&path) {
+                                self.add_error = Some(format!("Could not delete file: {error}"));
+                                return;
                             }
                         }
                         self.items.retain(|item| item.path != path);
@@ -628,6 +643,21 @@ impl SettingsApp {
                 .suffix(" ms")
                 .prefix("Poll interval: "),
         );
+    }
+}
+
+/// The host may hold the file for a moment after being told to stop.
+fn remove_library_file(path: &std::path::Path) -> std::io::Result<()> {
+    let mut attempts = 0;
+    loop {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) if attempts < 20 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            result => return result,
+        }
     }
 }
 
