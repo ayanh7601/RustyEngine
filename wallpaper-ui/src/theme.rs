@@ -2,21 +2,30 @@
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 
-pub const BG: Color32 = Color32::from_rgb(22, 24, 28);
-pub const PANEL: Color32 = Color32::from_rgb(29, 32, 37);
-pub const RAISED: Color32 = Color32::from_rgb(40, 44, 51);
-pub const LINE: Color32 = Color32::from_rgb(54, 59, 68);
-pub const TEXT: Color32 = Color32::from_rgb(232, 234, 237);
-pub const ACCENT: Color32 = Color32::from_rgb(212, 112, 62);
+pub const BG: Color32 = Color32::from_rgb(18, 19, 22);
+pub const PANEL: Color32 = Color32::from_rgb(26, 28, 32);
+pub const RAISED: Color32 = Color32::from_rgb(36, 39, 45);
+pub const LINE: Color32 = Color32::from_rgb(50, 54, 62);
+pub const TEXT: Color32 = Color32::from_rgb(236, 232, 227);
+pub const ACCENT: Color32 = Color32::from_rgb(232, 112, 42);
 
 pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
+    // Use the Windows UI font when present; egui's bundled font is the fallback.
+    if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\segoeui.ttf") {
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert("segoe".into(), egui::FontData::from_owned(bytes).into());
+        fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "segoe".into());
+        ctx.set_fonts(fonts);
+    }
     ctx.style_mut(|style| {
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.button_padding = egui::vec2(12.0, 6.0);
         style.spacing.interact_size.y = 30.0;
         let v = &mut style.visuals;
         v.panel_fill = BG;
+        v.widgets.active.bg_stroke = Stroke::new(2.0_f32, ACCENT);
+        v.window_shadow = egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(110) };
         v.window_fill = PANEL;
         v.extreme_bg_color = PANEL;
         v.window_stroke = Stroke::new(1.0_f32, LINE);

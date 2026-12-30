@@ -41,7 +41,7 @@ pub(crate) struct SettingsApp {
     search: String,
     filter: MediaFilter,
     page: Page,
-    settings_section: SettingsSection,
+    toast: Option<(&'static str, std::time::Instant)>,
     show_add: bool,
     add_url: String,
     create_name: String,
@@ -58,15 +58,11 @@ pub(crate) struct SettingsApp {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
-    Library,
-    Settings,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SettingsSection {
-    General,
     Wallpaper,
     Performance,
+    GameMode,
+    General,
+    About,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,11 +97,11 @@ impl SettingsApp {
             search: String::new(),
             filter: MediaFilter::All,
             page: if launch.show_settings {
-                Page::Settings
+                Page::General
             } else {
-                Page::Library
+                Page::Wallpaper
             },
-            settings_section: SettingsSection::General,
+            toast: None,
             show_add: false,
             add_url: String::new(),
             create_name: String::new(),
@@ -128,12 +124,16 @@ impl SettingsApp {
             Some(PathBuf::from(self.wallpaper_text.trim()))
         };
         self.config.pause_smoothing = self.config.pause_smoothing.clamp(0.0, 0.5);
+        let mut message = "Settings saved";
         if let Err(error) = self.config.save_to(&self.config_path) {
+            message = "Could not save settings";
             tracing::error!(%error, "could not save config");
         }
         if let Err(error) = AppRules::save_to(&self.rules_path, &self.rules) {
+            message = "Could not save app rules";
             tracing::error!(%error, "could not save app rules");
         }
+        self.toast = Some((message, std::time::Instant::now()));
         let _ = self
             .command_tx
             .send(Command::UpdateConfig(self.config.clone()));
@@ -159,7 +159,7 @@ impl SettingsApp {
             Ok(imported) => {
                 self.items = scan_all_library_items(self.config.wallpaper.as_deref());
                 self.selected_path = Some(imported);
-                self.page = Page::Library;
+                self.page = Page::Wallpaper;
                 self.show_add = false;
                 self.add_error = None;
             }
@@ -189,7 +189,7 @@ impl SettingsApp {
         self.items.retain(|existing| existing.path != path);
         self.items.push(item);
         self.selected_path = Some(path);
-        self.page = Page::Library;
+        self.page = Page::Wallpaper;
         self.show_add = false;
         self.add_error = None;
     }
@@ -218,7 +218,7 @@ impl SettingsApp {
             Ok(()) => {
                 self.items = scan_all_library_items(self.config.wallpaper.as_deref());
                 self.selected_path = Some(dir);
-                self.page = Page::Library;
+                self.page = Page::Wallpaper;
                 self.show_add = false;
                 self.add_error = None;
             }
@@ -255,7 +255,7 @@ impl SettingsApp {
 
     fn library_page(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            theme::title(ui, "Library");
+            theme::title(ui, "Wallpaper");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(theme::primary("Add wallpaper")).clicked() {
                     self.show_add = true;
@@ -514,54 +514,46 @@ impl SettingsApp {
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
-        theme::title(ui, "Settings");
-        ui.add_space(8.0);
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                for (section, label) in [
-                    (SettingsSection::General, "General"),
-                    (SettingsSection::Wallpaper, "Wallpaper"),
-                    (SettingsSection::Performance, "Performance"),
-                ] {
-                    ui.selectable_value(&mut self.settings_section, section, label);
-                }
-            });
-            ui.separator();
-            ui.vertical(|ui| match self.settings_section {
-                SettingsSection::General => {
-                    ui.heading("General");
-                    ui.checkbox(&mut self.config.start_on_boot, "Start RustyEngine at login");
-                    ui.checkbox(&mut self.config.mute, "Mute wallpaper audio");
-                    ui.label("Audio mute is ready for renderer audio support.");
-                    ui.label("Library folder: ")
-                        .on_hover_text(self.library_dir.display().to_string());
-                }
-                SettingsSection::Wallpaper => {
-                    ui.heading("Wallpaper");
-                    ui.label("Active wallpaper");
-                    ui.horizontal(|ui| {
-                        ui.text_edit_singleline(&mut self.wallpaper_text);
-                        if ui.button("Browse…").clicked() {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter(
-                                    "Media",
-                                    &["mp4", "mkv", "webm", "gif", "png", "jpg", "jpeg", "webp"],
-                                )
-                                .pick_file()
-                            {
-                                self.wallpaper_text = path.display().to_string();
-                            }
-                        }
-                    });
-                }
-                SettingsSection::Performance => self.performance(ui),
-            });
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(theme::primary("Save settings")).clicked() {
-                self.save();
+        match self.page {
+            Page::Performance => {
+                theme::title(ui, "Performance");
+                self.performance(ui);
             }
-        });
+            Page::GameMode => {
+                theme::title(ui, "Game Mode");
+                ui.label("When the host reports a Game Mode exit, the status bar shows it.");
+                ui.label("Editing a game process list isn't available in this window yet.");
+                ui.label("To pause for specific apps, add rules under Performance.");
+                return;
+            }
+            Page::General => {
+                theme::title(ui, "General");
+                ui.checkbox(&mut self.config.start_on_boot, "Start at login");
+                ui.weak("Saved to config. Check that Windows startup registration works on your build.");
+                ui.checkbox(&mut self.config.mute, "Mute wallpaper audio");
+                ui.weak("Audio support is coming soon.");
+                ui.add_space(12.0);
+                ui.label("Config file");
+                ui.weak(self.config_path.display().to_string());
+                if ui.button("Open config folder").clicked() {
+                    if let Some(dir) = self.config_path.parent() {
+                        if let Err(error) = std::process::Command::new("explorer").arg(dir).spawn() {
+                            tracing::error!(%error, "could not open config folder");
+                        }
+                    }
+                }
+            }
+            _ => {
+                theme::title(ui, "About");
+                ui.label(concat!("RustyWallpaper ", env!("CARGO_PKG_VERSION")));
+                ui.hyperlink_to("Source on GitHub", "https://github.com/ayanh7601/RustyEngine");
+                return;
+            }
+        }
+        ui.add_space(16.0);
+        if ui.add(theme::primary("Save settings")).clicked() {
+            self.save();
+        }
     }
 
     fn performance(&mut self, ui: &mut egui::Ui) {
@@ -671,13 +663,12 @@ impl eframe::App for SettingsApp {
         while let Ok(event) = self.ui_rx.try_recv() {
             match event {
                 UiEvent::OpenLibrary => {
-                    self.page = Page::Library;
+                    self.page = Page::Wallpaper;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 UiEvent::OpenGeneral => {
-                    self.page = Page::Settings;
-                    self.settings_section = SettingsSection::General;
+                    self.page = Page::General;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
@@ -691,22 +682,15 @@ impl eframe::App for SettingsApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
-        egui::TopBottomPanel::top("title_header")
+        let name = self.config.wallpaper.as_ref().and_then(|p| p.file_name());
+        let name = name.map_or_else(|| "No wallpaper".into(), |n| n.to_string_lossy().into_owned());
+        egui::TopBottomPanel::bottom("status_bar")
             .frame(theme::side(theme::PANEL))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("RustyWallpaper").strong());
-                    let color = match &self.status {
-                        Status::Playing { .. } => egui::Color32::from_rgb(92, 190, 112),
-                        Status::Paused { .. } => egui::Color32::from_rgb(230, 184, 66),
-                        Status::Failed { .. } => egui::Color32::from_rgb(222, 82, 75),
-                        Status::Stopped | Status::GameModeExit => egui::Color32::from_gray(128),
-                    };
-                    let (dot, _) =
-                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 4.0, color);
-                    ui.label(status_text(&self.status));
-                });
+                let algorithm = self.config.pause_algorithm;
+                if let Some(command) = crate::ui::status_bar(ui, &self.status, &name, algorithm) {
+                    let _ = self.command_tx.send(command);
+                }
             });
         egui::SidePanel::left("navigation")
             .exact_width(176.0)
@@ -715,31 +699,45 @@ impl eframe::App for SettingsApp {
             .show(ctx, |ui| {
                 ui.label(egui::RichText::new("RustyWallpaper").size(18.0).strong());
                 ui.add_space(16.0);
-                for (page, label) in [(Page::Library, "Library"), (Page::Settings, "Settings")] {
+                for (page, label) in [
+                    (Page::Wallpaper, "Wallpaper"),
+                    (Page::Performance, "Performance"),
+                    (Page::GameMode, "Game Mode"),
+                    (Page::General, "General"),
+                    (Page::About, "About"),
+                ] {
                     let item = egui::SelectableLabel::new(self.page == page, label);
                     if ui.add_sized([ui.available_width(), 34.0], item).clicked() {
                         self.page = page;
                     }
                 }
             });
-        if self.page == Page::Library && ctx.screen_rect().width() >= 900.0 {
+        if self.page == Page::Wallpaper && ctx.screen_rect().width() >= 900.0 {
             egui::SidePanel::right("details")
                 .resizable(true)
                 .default_width(282.0)
                 .frame(theme::side(theme::PANEL))
                 .show(ctx, |ui| self.details_pane(ui));
         }
-        egui::TopBottomPanel::bottom("status_strip").show(ctx, |ui| {
-            ui.label(status_text(&self.status));
-        });
         egui::CentralPanel::default()
             .frame(theme::side(theme::BG))
             .show(ctx, |ui| match self.page {
-                Page::Library => self.library_page(ui),
-                Page::Settings => self.settings_page(ui),
+                Page::Wallpaper => self.library_page(ui),
+                _ => {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.settings_page(ui));
+                }
             });
         self.add_dialog(ctx);
         self.confirm_remove_dialog(ctx);
+        if let Some((message, since)) = self.toast {
+            if since.elapsed().as_secs() < 3 {
+                egui::Area::new("toast".into())
+                    .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -80.0])
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(message));
+                    });
+            }
+        }
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 }
@@ -759,22 +757,6 @@ fn can_apply(media_type: MediaType) -> bool {
         media_type,
         MediaType::Scene | MediaType::Video | MediaType::Image
     )
-}
-
-fn status_text(status: &Status) -> String {
-    match status {
-        Status::Stopped => "Stopped".into(),
-        Status::Playing { scene } => {
-            let name = scene
-                .file_name()
-                .unwrap_or(scene.as_os_str())
-                .to_string_lossy();
-            format!("Playing — {name}")
-        }
-        Status::Paused { reason } => format!("Paused ({reason})"),
-        Status::GameModeExit => "Stopped · game-mode process exited".into(),
-        Status::Failed { reason } => format!("Could not apply · {reason}"),
-    }
 }
 
 fn truncate_path(path: &str) -> String {

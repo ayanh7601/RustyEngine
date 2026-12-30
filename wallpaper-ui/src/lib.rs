@@ -1,5 +1,6 @@
 pub mod config;
 pub mod core;
+pub mod format;
 pub mod library;
 
 #[cfg(windows)]
@@ -10,6 +11,8 @@ mod settings;
 mod theme;
 #[cfg(windows)]
 mod tray;
+#[cfg(windows)]
+mod ui;
 
 pub use config::{AppRule, AppRuleType, AppRules, Config, PauseAlgorithm};
 
