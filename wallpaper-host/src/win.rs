@@ -9,7 +9,7 @@ use wallpaper_backend::backend::{
 };
 use wallpaper_pause::{adapter, evaluate, Snapshot};
 use wallpaper_render::{
-    builtin_gradient, load_scene_package, MediaDecoder, MediaFrame, RenderError, Renderer,
+    builtin_gradient, load_scene_package, GpuVideo, MediaDecoder, MediaFrame, RenderError, Renderer,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -282,6 +282,29 @@ pub fn client_size(hwnd: HWND) -> (u32, u32) {
     (area.right.max(0) as u32, area.bottom.max(0) as u32)
 }
 
+fn open_media(path: &std::path::Path) -> Result<MediaDecoder, String> {
+    MediaDecoder::open(path).map_err(|error| format!("could not decode media: {error}"))
+}
+
+/// GPU playback for video files, unless `RUSTY_CPU_VIDEO` is set.
+fn start_gpu_video(window: &Window, path: &std::path::Path) -> Option<GpuVideo> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    let is_video = ["mp4", "m4v", "mov", "avi", "wmv", "mkv", "webm"].contains(&extension.as_str());
+    if !is_video || std::env::var_os("RUSTY_CPU_VIDEO").is_some() {
+        return None;
+    }
+    match GpuVideo::open(window.0 .0 as isize, path) {
+        Ok(video) => {
+            tracing::info!("video path: D3D11 (GPU)");
+            Some(video)
+        }
+        Err(error) => {
+            tracing::warn!("GPU video unavailable: {error}; using the CPU");
+            None
+        }
+    }
+}
+
 fn start_renderer(args: &Args, window: &Window) -> Option<Renderer> {
     if args.no_wgpu {
         tracing::info!("painting with GDI fallback (--no-wgpu)");
@@ -381,14 +404,16 @@ pub fn run(args: &Args) -> Result<(), String> {
     let (monitor, bounds) = primary_display()?;
     let size = place(&window, bounds)?;
     log_progman_z_order(&shell, surface.hwnd());
-    let mut media = args
+    let mut gpu = args
         .media
         .as_deref()
-        .map(MediaDecoder::open)
-        .transpose()
-        .map_err(|error| format!("could not decode media: {error}"))?;
+        .and_then(|path| start_gpu_video(&window, path));
+    let mut media = match args.media.as_deref() {
+        Some(path) if gpu.is_none() => Some(open_media(path)?),
+        _ => None,
+    };
     // Declared after `window`, so it is dropped before the window is destroyed.
-    let mut renderer = if media.is_none() {
+    let mut renderer = if args.media.is_none() {
         start_renderer(args, &window)
     } else {
         None
@@ -438,7 +463,16 @@ pub fn run(args: &Args) -> Result<(), String> {
         }
         // While paused the last frame stays on screen.
         if paused != Some(true) {
-            if let Some(media) = media.as_mut() {
+            if let Some(video) = gpu.as_mut() {
+                match video.present_next() {
+                    Ok(presented) => frames += u64::from(presented),
+                    Err(error) => {
+                        tracing::warn!("GPU video failed: {error}; using the CPU");
+                        gpu = None;
+                        media = args.media.as_deref().map(open_media).transpose()?;
+                    }
+                }
+            } else if let Some(media) = media.as_mut() {
                 match media.next_frame() {
                     Ok(Some(frame)) => {
                         if !paint_media(&window, &frame) {
@@ -483,8 +517,12 @@ pub fn run(args: &Args) -> Result<(), String> {
         }
         // Vsync may already have used up the frame time. Media wakes when its
         // next frame is due.
-        let wait = match media.as_ref() {
-            Some(media) if paused != Some(true) => media.until_due().min(FRAME),
+        let due = gpu
+            .as_ref()
+            .map(GpuVideo::until_due)
+            .or_else(|| media.as_ref().map(MediaDecoder::until_due));
+        let wait = match due {
+            Some(due) if paused != Some(true) => due.min(FRAME),
             _ => FRAME.saturating_sub(frame_start.elapsed()),
         };
         std::thread::sleep(wait);
@@ -494,7 +532,11 @@ pub fn run(args: &Args) -> Result<(), String> {
     if !window.exists() {
         return Err("wallpaper window was destroyed externally".into());
     }
-    let painter = if renderer.is_some() { "wgpu" } else { "GDI" };
+    let painter = match (&gpu, &renderer) {
+        (Some(_), _) => "D3D11 video",
+        (None, Some(_)) => "wgpu",
+        (None, None) => "GDI",
+    };
     tracing::info!("exiting after painting {frames} frames ({painter})");
     Ok(())
 }

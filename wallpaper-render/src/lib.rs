@@ -11,12 +11,16 @@ pub use scene::{builtin_gradient, load_scene_package, SceneError, ScenePackage};
 #[cfg(windows)]
 mod device;
 #[cfg(windows)]
+mod gpu_video;
+#[cfg(windows)]
 mod media;
 #[cfg(windows)]
 mod surface;
 #[cfg(windows)]
 mod windows_renderer;
 
+#[cfg(windows)]
+pub use gpu_video::GpuVideo;
 #[cfg(windows)]
 pub use media::{MediaDecoder, MediaError, MediaFrame};
 #[cfg(windows)]
