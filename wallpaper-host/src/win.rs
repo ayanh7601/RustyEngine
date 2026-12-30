@@ -305,6 +305,20 @@ fn start_gpu_video(window: &Window, path: &std::path::Path) -> Option<GpuVideo> 
     }
 }
 
+fn start_playback(
+    window: &Window,
+    path: &std::path::Path,
+) -> Result<(Option<GpuVideo>, Option<MediaDecoder>), String> {
+    let gpu = start_gpu_video(window, path);
+    let media = if gpu.is_none() {
+        tracing::info!("media path: CPU MediaDecoder");
+        Some(open_media(path)?)
+    } else {
+        None
+    };
+    Ok((gpu, media))
+}
+
 fn start_renderer(args: &Args, window: &Window) -> Option<Renderer> {
     if args.no_wgpu {
         tracing::info!("painting with GDI fallback (--no-wgpu)");
@@ -404,13 +418,9 @@ pub fn run(args: &Args) -> Result<(), String> {
     let (monitor, bounds) = primary_display()?;
     let size = place(&window, bounds)?;
     log_progman_z_order(&shell, surface.hwnd());
-    let mut gpu = args
-        .media
-        .as_deref()
-        .and_then(|path| start_gpu_video(&window, path));
-    let mut media = match args.media.as_deref() {
-        Some(path) if gpu.is_none() => Some(open_media(path)?),
-        _ => None,
+    let (mut gpu, mut media) = match args.media.as_deref() {
+        Some(path) => start_playback(&window, path)?,
+        None => (None, None),
     };
     // Declared after `window`, so it is dropped before the window is destroyed.
     let mut renderer = if args.media.is_none() {
@@ -423,6 +433,7 @@ pub fn run(args: &Args) -> Result<(), String> {
     let mut paused = None;
     let mut last_eval: Option<Instant> = None;
     let mut was_manual_paused = false;
+    let mut playback_released = false;
     let mut frames = 0u64;
 
     // Time the run from here, so slow start-up (first wgpu init) does not use it up.
@@ -461,6 +472,18 @@ pub fn run(args: &Args) -> Result<(), String> {
             }
             last_eval = Some(Instant::now());
         }
+        if paused == Some(true) && !playback_released {
+            // Keep the displayed frame, but release Media Foundation and D3D11
+            // objects while playback is paused.
+            gpu = None;
+            media = None;
+            playback_released = true;
+        } else if paused == Some(false) && playback_released {
+            if let Some(path) = args.media.as_deref() {
+                (gpu, media) = start_playback(&window, path)?;
+            }
+            playback_released = false;
+        }
         // While paused the last frame stays on screen.
         if paused != Some(true) {
             if let Some(video) = gpu.as_mut() {
@@ -469,6 +492,7 @@ pub fn run(args: &Args) -> Result<(), String> {
                     Err(error) => {
                         tracing::warn!("GPU video failed: {error}; using the CPU");
                         gpu = None;
+                        tracing::info!("video path: CPU MediaDecoder fallback");
                         media = args.media.as_deref().map(open_media).transpose()?;
                     }
                 }

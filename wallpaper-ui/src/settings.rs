@@ -4,15 +4,16 @@ use crate::library::{
     add_web_url, import_local, remove_web_url, scan_all_library_items, LibraryItem, MediaType,
 };
 use crate::theme;
-use crate::tray::TrayMenuState;
 use eframe::egui;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
 
 pub(crate) enum UiEvent {
     OpenLibrary,
     OpenGeneral,
-    Core(Command),
+    Status(Status),
 }
 
 pub(crate) struct SettingsLaunch {
@@ -25,9 +26,8 @@ pub(crate) struct SettingsLaunch {
     pub items: Vec<LibraryItem>,
     pub show_settings: bool,
     pub command_tx: Sender<Command>,
-    pub status_rx: Receiver<Status>,
     pub ui_rx: Receiver<UiEvent>,
-    pub tray_menu: TrayMenuState,
+    pub visibility: Arc<AtomicBool>,
 }
 
 pub(crate) struct SettingsApp {
@@ -49,11 +49,11 @@ pub(crate) struct SettingsApp {
     confirm_remove: Option<PathBuf>,
     status: Status,
     command_tx: Sender<Command>,
-    status_rx: Receiver<Status>,
     ui_rx: Receiver<UiEvent>,
     config_path: PathBuf,
     rules_path: PathBuf,
-    tray_menu: TrayMenuState,
+    visible: bool,
+    visibility: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,11 +109,11 @@ impl SettingsApp {
             confirm_remove: None,
             status: Status::Stopped,
             command_tx: launch.command_tx,
-            status_rx: launch.status_rx,
             ui_rx: launch.ui_rx,
             config_path: launch.config_path,
             rules_path: launch.rules_path,
-            tray_menu: launch.tray_menu,
+            visible: launch.show_settings,
+            visibility: launch.visibility,
         }
     }
 
@@ -529,7 +529,9 @@ impl SettingsApp {
             Page::General => {
                 theme::title(ui, "General");
                 ui.checkbox(&mut self.config.start_on_boot, "Start at login");
-                ui.weak("Saved to config. Check that Windows startup registration works on your build.");
+                ui.weak(
+                    "Saved to config. Check that Windows startup registration works on your build.",
+                );
                 ui.checkbox(&mut self.config.mute, "Mute wallpaper audio");
                 ui.weak("Audio support is coming soon.");
                 ui.add_space(12.0);
@@ -537,7 +539,8 @@ impl SettingsApp {
                 ui.weak(self.config_path.display().to_string());
                 if ui.button("Open config folder").clicked() {
                     if let Some(dir) = self.config_path.parent() {
-                        if let Err(error) = std::process::Command::new("explorer").arg(dir).spawn() {
+                        if let Err(error) = std::process::Command::new("explorer").arg(dir).spawn()
+                        {
                             tracing::error!(%error, "could not open config folder");
                         }
                     }
@@ -546,7 +549,10 @@ impl SettingsApp {
             _ => {
                 theme::title(ui, "About");
                 ui.label(concat!("RustyWallpaper ", env!("CARGO_PKG_VERSION")));
-                ui.hyperlink_to("Source on GitHub", "https://github.com/ayanh7601/RustyEngine");
+                ui.hyperlink_to(
+                    "Source on GitHub",
+                    "https://github.com/ayanh7601/RustyEngine",
+                );
                 return;
             }
         }
@@ -656,34 +662,39 @@ fn item_is_web_url(path: &std::path::Path) -> bool {
 
 impl eframe::App for SettingsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        while let Ok(status) = self.status_rx.try_recv() {
-            self.status = status;
-            self.tray_menu.update(&self.status);
-        }
         while let Ok(event) = self.ui_rx.try_recv() {
             match event {
                 UiEvent::OpenLibrary => {
                     self.page = Page::Wallpaper;
+                    self.visible = true;
+                    self.visibility.store(true, Ordering::Relaxed);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
                 }
                 UiEvent::OpenGeneral => {
                     self.page = Page::General;
+                    self.visible = true;
+                    self.visibility.store(true, Ordering::Relaxed);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
                 }
-                UiEvent::Core(command) => {
-                    let _ = self.command_tx.send(command);
-                }
+                UiEvent::Status(status) => self.status = status,
             }
         }
         if ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.visible = false;
+            self.visibility.store(false, Ordering::Relaxed);
         }
 
         let name = self.config.wallpaper.as_ref().and_then(|p| p.file_name());
-        let name = name.map_or_else(|| "No wallpaper".into(), |n| n.to_string_lossy().into_owned());
+        let name = name.map_or_else(
+            || "No wallpaper".into(),
+            |n| n.to_string_lossy().into_owned(),
+        );
         egui::TopBottomPanel::bottom("status_bar")
             .frame(theme::side(theme::PANEL))
             .show(ctx, |ui| {
@@ -730,15 +741,20 @@ impl eframe::App for SettingsApp {
         self.add_dialog(ctx);
         self.confirm_remove_dialog(ctx);
         if let Some((message, since)) = self.toast {
-            if since.elapsed().as_secs() < 3 {
+            let remaining = std::time::Duration::from_secs(3).saturating_sub(since.elapsed());
+            if remaining.is_zero() {
+                self.toast = None;
+            } else {
                 egui::Area::new("toast".into())
                     .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -80.0])
                     .show(ctx, |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(message));
                     });
+                if self.visible {
+                    ctx.request_repaint_after(remaining);
+                }
             }
         }
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 }
 
