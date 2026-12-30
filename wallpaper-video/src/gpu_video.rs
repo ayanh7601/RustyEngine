@@ -51,15 +51,104 @@ fn missing(what: &str) -> MediaError {
     MediaError::Foundation(format!("no {what}"))
 }
 
+#[derive(Clone, Copy)]
+struct VideoColorInfo {
+    matrix: YuvMatrix,
+    range: NominalRange,
+}
+
+#[derive(Clone, Copy)]
+enum YuvMatrix {
+    Bt601,
+    Bt709,
+}
+
+impl YuvMatrix {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Bt601 => "BT.601",
+            Self::Bt709 => "BT.709",
+        }
+    }
+
+    fn is_bt709(self) -> bool {
+        matches!(self, Self::Bt709)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NominalRange {
+    Full,
+    Limited,
+}
+
+impl NominalRange {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Full => "0_255",
+            Self::Limited => "16_235",
+        }
+    }
+
+    fn video_processor_value(self) -> u32 {
+        match self {
+            Self::Full => 1,
+            Self::Limited => 2,
+        }
+    }
+}
+
+impl VideoColorInfo {
+    fn dxgi_input_space(self) -> (DXGI_COLOR_SPACE_TYPE, &'static str) {
+        match (self.matrix, self.range) {
+            (YuvMatrix::Bt709, NominalRange::Limited) => (
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                "YCBCR_STUDIO_G22_LEFT_P709",
+            ),
+            (YuvMatrix::Bt709, NominalRange::Full) => (
+                DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+                "YCBCR_FULL_G22_LEFT_P709",
+            ),
+            (YuvMatrix::Bt601, NominalRange::Limited) => (
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
+                "YCBCR_STUDIO_G22_LEFT_P601",
+            ),
+            (YuvMatrix::Bt601, NominalRange::Full) => (
+                DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601,
+                "YCBCR_FULL_G22_LEFT_P601",
+            ),
+        }
+    }
+
+    fn legacy_input_space(self) -> D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+        let ycbcr_matrix = u32::from(self.matrix.is_bt709()) << 2;
+        let nominal_range = self.range.video_processor_value() << 4;
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+            // Usage=0, RGB_Range=0, YCbCr_xvYCC=0.
+            _bitfield: ycbcr_matrix | nominal_range,
+        }
+    }
+
+    fn legacy_output_space(self) -> D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+        let ycbcr_matrix = u32::from(self.matrix.is_bt709()) << 2;
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+            // Usage=0, RGB_Range=0 (full), Nominal_Range=1 (0_255).
+            _bitfield: ycbcr_matrix | (1 << 4),
+        }
+    }
+}
+
 pub struct GpuVideo {
     // Declaration order matters: release all MF/D3D objects before Runtime.
     reader: IMFSourceReader,
     swap_chain: IDXGISwapChain1,
     input_views: HashMap<(usize, u32), ID3D11VideoProcessorInputView>,
-    output_view: Option<ID3D11VideoProcessorOutputView>,
+    output_views: HashMap<u32, ID3D11VideoProcessorOutputView>,
     processor: Option<ID3D11VideoProcessor>,
     _processor_enum: Option<ID3D11VideoProcessorEnumerator>,
     processor_input_size: Option<(u32, u32)>,
+    color_info: VideoColorInfo,
+    processor_settings_logged: bool,
     video_context: ID3D11VideoContext,
     context: ID3D11DeviceContext,
     render_target: ID3D11Texture2D,
@@ -91,7 +180,7 @@ impl GpuVideo {
             .cast()
             .map_err(context("querying D3D11 video context"))?;
         let manager = create_manager(&device)?;
-        let (reader, width, height) = create_reader(path, &manager)?;
+        let (reader, width, height, color_info) = create_reader(path, &manager)?;
         let (swap_chain, swap_mode, buffer_count) =
             create_swap_chain(&device, HWND(hwnd as *mut _), client_width, client_height)?;
         tracing::info!(
@@ -104,10 +193,12 @@ impl GpuVideo {
             reader,
             swap_chain,
             input_views: HashMap::new(),
-            output_view: None,
+            output_views: HashMap::new(),
             processor: None,
             _processor_enum: None,
             processor_input_size: None,
+            color_info,
+            processor_settings_logged: false,
             video_context,
             context: context_,
             render_target,
@@ -162,38 +253,48 @@ impl GpuVideo {
             .map_err(context("creating video processor enumerator"))?;
         let processor = unsafe { video_device.CreateVideoProcessor(&processor_enum, 0) }
             .map_err(context("creating video processor"))?;
-        let output_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-            },
-        };
-        let mut output_view = None;
-        unsafe {
-            video_device.CreateVideoProcessorOutputView(
-                &self.render_target,
-                &processor_enum,
-                &output_desc,
-                Some(&mut output_view),
-            )
-        }
-        .map_err(context("creating video processor output view"))?;
-        let output_view = output_view.ok_or_else(|| missing("video processor output view"))?;
-        let output_color = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 1 << 1 };
-        let input_color = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-            _bitfield: if self.width >= 720 { 1 << 2 } else { 0 },
-        };
         unsafe {
             self.video_context
-                .VideoProcessorSetOutputColorSpace(&processor, &output_color);
-            self.video_context
-                .VideoProcessorSetStreamColorSpace(&processor, 0, &input_color);
+                .VideoProcessorSetStreamAutoProcessingMode(&processor, 0, BOOL(0));
+            self.video_context.VideoProcessorSetOutputAlphaFillMode(
+                &processor,
+                D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE_OPAQUE,
+                0,
+            );
         }
-        self.input_views.clear();
-        self.output_view = Some(output_view);
+        let color_space_path = if let Ok(video_context1) =
+            self.video_context.cast::<ID3D11VideoContext1>()
+        {
+            let (input_space, _) = self.color_info.dxgi_input_space();
+            unsafe {
+                video_context1.VideoProcessorSetStreamColorSpace1(&processor, 0, input_space);
+                video_context1.VideoProcessorSetOutputColorSpace1(
+                    &processor,
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                );
+            }
+            "ID3D11VideoContext1 color spaces"
+        } else {
+            let input_space = self.color_info.legacy_input_space();
+            let output_space = self.color_info.legacy_output_space();
+            unsafe {
+                self.video_context
+                    .VideoProcessorSetStreamColorSpace(&processor, 0, &input_space);
+                self.video_context
+                    .VideoProcessorSetOutputColorSpace(&processor, &output_space);
+            }
+            "fallback ID3D11VideoContext color spaces"
+        };
+        self.output_views.clear();
         self.processor = Some(processor);
         self._processor_enum = Some(processor_enum);
         self.processor_input_size = Some((input_width, input_height));
+        if !self.processor_settings_logged {
+            tracing::info!("gpu video: auto processing disabled");
+            tracing::info!("gpu video: using {color_space_path}");
+            self.processor_settings_logged = true;
+        }
+        self.input_views.clear();
         tracing::info!(
             "gpu video: video processor input {input_width}x{input_height} output {}x{}",
             self.client_width,
@@ -320,10 +421,43 @@ impl GpuVideo {
             .processor
             .as_ref()
             .ok_or_else(|| missing("video processor"))?;
+        let back_index = self
+            .swap_chain
+            .cast::<IDXGISwapChain3>()
+            .map(|chain| unsafe { chain.GetCurrentBackBufferIndex() })
+            .unwrap_or(0);
+        let back_buffer: ID3D11Texture2D = unsafe { self.swap_chain.GetBuffer(back_index) }
+            .map_err(context("getting swapchain buffer"))?;
+        if !self.output_views.contains_key(&back_index) {
+            let video_device: ID3D11VideoDevice = self
+                ._device
+                .cast()
+                .map_err(context("querying video device for output view"))?;
+            let output_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            };
+            let mut view = None;
+            unsafe {
+                video_device.CreateVideoProcessorOutputView(
+                    &back_buffer,
+                    processor_enum,
+                    &output_desc,
+                    Some(&mut view),
+                )
+            }
+            .map_err(context("creating swapchain video processor output view"))?;
+            self.output_views.insert(
+                back_index,
+                view.ok_or_else(|| missing("swapchain video processor output view"))?,
+            );
+        }
         let output_view = self
-            .output_view
-            .as_ref()
-            .ok_or_else(|| missing("video processor output view"))?;
+            .output_views
+            .get(&back_index)
+            .ok_or_else(|| missing("cached swapchain output view"))?;
         let mip_levels = texture_desc.MipLevels.max(1);
         let array_slice = subresource / mip_levels;
         let mip_slice = subresource % mip_levels;
@@ -345,13 +479,13 @@ impl GpuVideo {
                     },
                 },
             };
-            let device: ID3D11VideoDevice = self
+            let video_device: ID3D11VideoDevice = self
                 ._device
                 .cast()
                 .map_err(context("querying video device for input view"))?;
             let mut view = None;
             unsafe {
-                device.CreateVideoProcessorInputView(
+                video_device.CreateVideoProcessorInputView(
                     &texture,
                     processor_enum,
                     &desc,
@@ -410,15 +544,8 @@ impl GpuVideo {
         unsafe { ManuallyDrop::drop(&mut stream.pInputSurface) };
         blit_result.map_err(context("scaling NV12 frame"))?;
 
-        let back_index = self
-            .swap_chain
-            .cast::<IDXGISwapChain3>()
-            .map(|chain| unsafe { chain.GetCurrentBackBufferIndex() })
-            .unwrap_or(0);
-        let back_buffer: ID3D11Texture2D = unsafe { self.swap_chain.GetBuffer(back_index) }
-            .map_err(context("getting swapchain buffer"))?;
         unsafe {
-            self.context.CopyResource(&back_buffer, &self.render_target);
+            self.context.CopyResource(&self.render_target, &back_buffer);
             self.swap_chain
                 .Present(0, DXGI_PRESENT(0))
                 .ok()
@@ -495,7 +622,7 @@ fn create_manager(device: &ID3D11Device) -> Result<IMFDXGIDeviceManager, MediaEr
 fn create_reader(
     path: &Path,
     manager: &IMFDXGIDeviceManager,
-) -> Result<(IMFSourceReader, u32, u32), MediaError> {
+) -> Result<(IMFSourceReader, u32, u32, VideoColorInfo), MediaError> {
     use std::os::windows::ffi::OsStrExt;
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     wide.push(0);
@@ -544,7 +671,49 @@ fn create_reader(
                 "decoder returned empty dimensions".into(),
             ));
         }
-        Ok((reader, width, height))
+        let fallback_matrix = if width >= 720 || height >= 720 {
+            YuvMatrix::Bt709
+        } else {
+            YuvMatrix::Bt601
+        };
+        // MFVideoTransferMatrix_BT709 is 1 and BT601 is 2 in the Windows SDK.
+        let matrix = match current.GetUINT32(&MF_MT_YUV_MATRIX).ok() {
+            Some(value) if value == MFVideoTransferMatrix_BT709.0 as u32 => YuvMatrix::Bt709,
+            Some(value) if value == MFVideoTransferMatrix_BT601.0 as u32 => YuvMatrix::Bt601,
+            _ => fallback_matrix,
+        };
+        let range = match current.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).ok() {
+            Some(1) => NominalRange::Full,
+            Some(2) => NominalRange::Limited,
+            _ => NominalRange::Limited,
+        };
+        let color_info = VideoColorInfo { matrix, range };
+        let (_, input_name) = color_info.dxgi_input_space();
+        tracing::info!(
+            "gpu video: color input={input_name} matrix={} range={} output=RGB_FULL",
+            matrix.name(),
+            range.name()
+        );
+
+        let transfer = current.GetUINT32(&MF_MT_TRANSFER_FUNCTION).ok();
+        let primaries = current.GetUINT32(&MF_MT_VIDEO_PRIMARIES).ok();
+        let p010 = subtype == MFVideoFormat_P010;
+        let hdr_transfer = matches!(
+            transfer,
+            Some(value)
+                if value == MFVideoTransFunc_2084.0 as u32
+                    || value == MFVideoTransFunc_HLG.0 as u32
+        );
+        let hdr_primaries = primaries == Some(MFVideoPrimaries_BT2020.0 as u32);
+        if p010 || hdr_transfer || hdr_primaries {
+            tracing::warn!(
+                "gpu video: HDR/P010 output detected (subtype={subtype:?}, transfer={transfer:?}, primaries={primaries:?}); the GPU pipeline only supports 8-bit NV12 SDR"
+            );
+            return Err(MediaError::Foundation(
+                "P010/HDR decoder output is unsupported by the NV12 SDR GPU pipeline".into(),
+            ));
+        }
+        Ok((reader, width, height, color_info))
     }
 }
 
@@ -592,6 +761,7 @@ fn create_swap_chain(
             Count: 1,
             Quality: 0,
         },
+        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
         Scaling: DXGI_SCALING_STRETCH,
         ..Default::default()
