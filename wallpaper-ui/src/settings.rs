@@ -76,6 +76,9 @@ enum MediaFilter {
 
 impl SettingsApp {
     pub(crate) fn new(launch: SettingsLaunch) -> Self {
+        launch
+            .visibility
+            .store(launch.show_settings, Ordering::Relaxed);
         let selected_path = launch
             .config
             .wallpaper
@@ -686,7 +689,12 @@ impl eframe::App for SettingsApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     ctx.request_repaint();
                 }
-                UiEvent::Status(status) => self.status = status,
+                UiEvent::Status(status) => {
+                    self.status = status;
+                    if self.visibility.load(Ordering::Relaxed) {
+                        self.visible = true;
+                    }
+                }
             }
         }
         if ctx.input(|input| input.viewport().close_requested()) {
@@ -694,6 +702,13 @@ impl eframe::App for SettingsApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.visible = false;
             self.visibility.store(false, Ordering::Relaxed);
+        }
+
+        // The tray can make the window visible before its Open event is handled.
+        // Keep the paint gate aligned with that shared state so a wake cannot
+        // leave the window showing an unpainted frame.
+        if self.visibility.load(Ordering::Relaxed) {
+            self.visible = true;
         }
 
         if !self.visible {
