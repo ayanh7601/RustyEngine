@@ -142,7 +142,7 @@ pub struct GpuVideo {
     // Declaration order matters: release all MF/D3D objects before Runtime.
     reader: IMFSourceReader,
     swap_chain: IDXGISwapChain1,
-    input_views: HashMap<(usize, u32), ID3D11VideoProcessorInputView>,
+    input_view: Option<((usize, u32), ID3D11VideoProcessorInputView)>,
     output_views: HashMap<u32, ID3D11VideoProcessorOutputView>,
     processor: Option<ID3D11VideoProcessor>,
     _processor_enum: Option<ID3D11VideoProcessorEnumerator>,
@@ -151,7 +151,6 @@ pub struct GpuVideo {
     processor_settings_logged: bool,
     video_context: ID3D11VideoContext,
     context: ID3D11DeviceContext,
-    render_target: ID3D11Texture2D,
     _manager: IMFDXGIDeviceManager,
     _device: ID3D11Device,
     width: u32,
@@ -159,6 +158,7 @@ pub struct GpuVideo {
     client_width: u32,
     client_height: u32,
     decoder_texture_logged: bool,
+    last_presented_backbuffer: Option<u32>,
     next_due: Instant,
     _runtime: Runtime,
 }
@@ -187,12 +187,10 @@ impl GpuVideo {
             "gpu video: swapchain {swap_mode} {client_width}x{client_height} buffers={buffer_count}"
         );
 
-        let render_target = create_render_target(&device, client_width, client_height)?;
-
         let mut video = Self {
             reader,
             swap_chain,
-            input_views: HashMap::new(),
+            input_view: None,
             output_views: HashMap::new(),
             processor: None,
             _processor_enum: None,
@@ -201,7 +199,6 @@ impl GpuVideo {
             processor_settings_logged: false,
             video_context,
             context: context_,
-            render_target,
             _manager: manager,
             _device: device,
             width,
@@ -209,6 +206,7 @@ impl GpuVideo {
             client_width,
             client_height,
             decoder_texture_logged: false,
+            last_presented_backbuffer: None,
             next_due: Instant::now(),
             _runtime: runtime,
         };
@@ -294,7 +292,7 @@ impl GpuVideo {
             tracing::info!("gpu video: using {color_space_path}");
             self.processor_settings_logged = true;
         }
-        self.input_views.clear();
+        self.input_view = None;
         tracing::info!(
             "gpu video: video processor input {input_width}x{input_height} output {}x{}",
             self.client_width,
@@ -305,6 +303,95 @@ impl GpuVideo {
 
     /// Copies the last video-processor output to CPU memory for a paused GDI frame.
     pub fn snapshot_last_frame(&self) -> Result<Vec<u8>, MediaError> {
+        if self.last_presented_backbuffer.is_none() {
+            return Err(missing("presented frame for snapshot"));
+        }
+        let input = self
+            .input_view
+            .as_ref()
+            .map(|(_, view)| view)
+            .ok_or_else(|| missing("cached decoder input view for snapshot"))?;
+        let processor = self
+            .processor
+            .as_ref()
+            .ok_or_else(|| missing("video processor for snapshot"))?;
+        let processor_enum = self
+            ._processor_enum
+            .as_ref()
+            .ok_or_else(|| missing("video processor enumerator for snapshot"))?;
+        // Re-blit the retained last decoded surface to the current swapchain
+        // buffer. FLIP_DISCARD may discard the contents of a buffer on Present,
+        // so taking the snapshot from the current backbuffer is more reliable
+        // than reading the buffer that was presented on the previous frame.
+        let back_index = self
+            .swap_chain
+            .cast::<IDXGISwapChain3>()
+            .map(|chain| unsafe { chain.GetCurrentBackBufferIndex() })
+            .unwrap_or(0);
+        let back_buffer: ID3D11Texture2D = unsafe { self.swap_chain.GetBuffer(back_index) }
+            .map_err(context("getting swapchain buffer for snapshot"))?;
+        let output_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let video_device: ID3D11VideoDevice = self
+            ._device
+            .cast()
+            .map_err(context("querying video device for snapshot"))?;
+        let mut output_view = None;
+        unsafe {
+            video_device.CreateVideoProcessorOutputView(
+                &back_buffer,
+                processor_enum,
+                &output_desc,
+                Some(&mut output_view),
+            )
+        }
+        .map_err(context("creating snapshot output view"))?;
+        let output_view = output_view.ok_or_else(|| missing("snapshot output view"))?;
+        let source_rect = RECT {
+            left: 0,
+            top: 0,
+            right: self.width as i32,
+            bottom: self.height as i32,
+        };
+        let dest_rect = RECT {
+            left: 0,
+            top: 0,
+            right: self.client_width as i32,
+            bottom: self.client_height as i32,
+        };
+        unsafe {
+            self.video_context.VideoProcessorSetStreamSourceRect(
+                processor,
+                0,
+                BOOL(1),
+                Some(&source_rect),
+            );
+            self.video_context.VideoProcessorSetStreamDestRect(
+                processor,
+                0,
+                BOOL(1),
+                Some(&dest_rect),
+            );
+        }
+        let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: BOOL(1),
+            pInputSurface: ManuallyDrop::new(Some(input.clone())),
+            ..Default::default()
+        };
+        let blit_result = unsafe {
+            self.video_context.VideoProcessorBlt(
+                processor,
+                &output_view,
+                0,
+                std::slice::from_ref(&stream),
+            )
+        };
+        unsafe { ManuallyDrop::drop(&mut stream.pInputSurface) };
+        blit_result.map_err(context("rendering paused frame snapshot"))?;
         let staging_desc = D3D11_TEXTURE2D_DESC {
             Width: self.client_width,
             Height: self.client_height,
@@ -326,7 +413,7 @@ impl GpuVideo {
         }
         .map_err(context("creating frame snapshot staging texture"))?;
         let staging = staging.ok_or_else(|| missing("frame snapshot staging texture"))?;
-        unsafe { self.context.CopyResource(&staging, &self.render_target) };
+        unsafe { self.context.CopyResource(&staging, &back_buffer) };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
             self.context
@@ -372,6 +459,9 @@ impl GpuVideo {
                     return Err(missing("frames in video"));
                 }
                 rewound = true;
+                // Release the decoder surface held by the cached processor view
+                // before Media Foundation reuses or rotates its pool on seek.
+                self.input_view = None;
                 unsafe {
                     self.reader
                         .SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(0i64))
@@ -404,8 +494,10 @@ impl GpuVideo {
         }
         if !self.decoder_texture_logged {
             tracing::info!(
-                "gpu video: decoder texture format={:?} {}x{} array_size={} subresource={subresource}",
+                "gpu video: decoder texture format={:?} visible={}x{} padded={}x{} array_size={} subresource={subresource}",
                 texture_desc.Format,
+                self.width,
+                self.height,
                 texture_desc.Width,
                 texture_desc.Height,
                 texture_desc.ArraySize
@@ -468,7 +560,11 @@ impl GpuVideo {
             )));
         }
         let raw = Interface::as_raw(&texture) as usize;
-        if !self.input_views.contains_key(&(raw, subresource)) {
+        let key = (raw, subresource);
+        if self.input_view.as_ref().map(|(cached_key, _)| *cached_key) != Some(key) {
+            // A processor input view retains its decoder texture. Keep only the
+            // current one so old frames do not pin the entire decoder surface pool.
+            self.input_view = None;
             let desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 FourCC: 0,
                 ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -493,14 +589,16 @@ impl GpuVideo {
                 )
             }
             .map_err(context("creating NV12 input view"))?;
-            self.input_views.insert(
-                (raw, subresource),
+            self.input_view = Some((
+                key,
                 view.ok_or_else(|| missing("video processor input view"))?,
-            );
+            ));
         }
         let input = self
-            .input_views
-            .get(&(raw, subresource))
+            .input_view
+            .as_ref()
+            .filter(|(cached_key, _)| *cached_key == key)
+            .map(|(_, view)| view)
             .ok_or_else(|| missing("cached video processor input view"))?;
         let source_rect = RECT {
             left: 0,
@@ -545,12 +643,12 @@ impl GpuVideo {
         blit_result.map_err(context("scaling NV12 frame"))?;
 
         unsafe {
-            self.context.CopyResource(&self.render_target, &back_buffer);
             self.swap_chain
                 .Present(0, DXGI_PRESENT(0))
                 .ok()
                 .map_err(context("presenting video frame"))?;
         }
+        self.last_presented_backbuffer = Some(back_index);
 
         let delay = unsafe { sample.GetSampleDuration() }
             .ok()
@@ -629,14 +727,11 @@ fn create_reader(
     let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     unsafe {
         let mut attributes = None;
-        MFCreateAttributes(&mut attributes, 3).map_err(context("reader attributes"))?;
+        MFCreateAttributes(&mut attributes, 2).map_err(context("reader attributes"))?;
         let attributes = attributes.ok_or_else(|| missing("reader attributes"))?;
         attributes
             .SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, manager)
             .map_err(context("setting D3D device manager"))?;
-        attributes
-            .SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)
-            .map_err(context("enabling advanced video processing"))?;
         attributes
             .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
             .map_err(context("enabling hardware transforms"))?;
@@ -649,9 +744,12 @@ fn create_reader(
         media_type
             .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
             .map_err(context("requesting NV12 output"))?;
-        reader
-            .SetCurrentMediaType(stream, None, &media_type)
-            .map_err(context("configuring NV12 decoder output"))?;
+        if let Err(error) = reader.SetCurrentMediaType(stream, None, &media_type) {
+            tracing::warn!(
+                "gpu video: direct hardware NV12 negotiation failed; using CPU fallback: {error}"
+            );
+            return Err(context("configuring direct NV12 decoder output")(error));
+        }
         let current = reader
             .GetCurrentMediaType(stream)
             .map_err(context("reading negotiated decoder output"))?;
@@ -713,33 +811,16 @@ fn create_reader(
                 "P010/HDR decoder output is unsupported by the NV12 SDR GPU pipeline".into(),
             ));
         }
+        if subtype != MFVideoFormat_NV12 {
+            tracing::warn!(
+                "gpu video: decoder negotiated {subtype:?} instead of NV12; using CPU fallback"
+            );
+            return Err(MediaError::Foundation(format!(
+                "decoder negotiated {subtype:?}; direct NV12 output is required"
+            )));
+        }
         Ok((reader, width, height, color_info))
     }
-}
-
-fn create_render_target(
-    device: &ID3D11Device,
-    width: u32,
-    height: u32,
-) -> Result<ID3D11Texture2D, MediaError> {
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: width,
-        Height: height,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-        ..Default::default()
-    };
-    let mut texture = None;
-    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
-        .map_err(context("creating video output texture"))?;
-    texture.ok_or_else(|| missing("video output texture"))
 }
 
 fn create_swap_chain(

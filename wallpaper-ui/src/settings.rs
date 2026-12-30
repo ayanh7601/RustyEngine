@@ -696,6 +696,16 @@ impl eframe::App for SettingsApp {
             self.visibility.store(false, Ordering::Relaxed);
         }
 
+        if !self.visible {
+            if self
+                .toast
+                .is_some_and(|(_, since)| since.elapsed() >= std::time::Duration::from_secs(3))
+            {
+                self.toast = None;
+            }
+            return;
+        }
+
         let name = self.config.wallpaper.as_ref().and_then(|p| p.file_name());
         let name = name.map_or_else(
             || "No wallpaper".into(),
@@ -756,9 +766,7 @@ impl eframe::App for SettingsApp {
                     .show(ctx, |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(message));
                     });
-                if self.visible {
-                    ctx.request_repaint_after(remaining);
-                }
+                ctx.request_repaint_after(remaining);
             }
         }
     }

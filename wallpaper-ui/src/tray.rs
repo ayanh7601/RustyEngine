@@ -97,6 +97,7 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
     let (ui_tx, ui_rx) = channel();
     let visibility = Arc::new(AtomicBool::new(show_settings));
     let repaint_context = Arc::new(Mutex::new(None));
+    let latest_status = Arc::new(Mutex::new(Status::Stopped));
     let menu_entries = items
         .iter()
         .enumerate()
@@ -111,6 +112,7 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
     let (tray_ready_tx, tray_ready_rx) = sync_channel(1);
     let tray_visibility = Arc::clone(&visibility);
     let tray_context = Arc::clone(&repaint_context);
+    let tray_latest_status = Arc::clone(&latest_status);
     let tray_core = Arc::clone(&core);
     let tray_commands = command_tx.clone();
     let tray_thread = thread::Builder::new()
@@ -124,6 +126,7 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
                 tray_core,
                 tray_visibility,
                 tray_context,
+                tray_latest_status,
                 tray_ready_tx,
             )
         })?;
@@ -203,6 +206,7 @@ fn tray_message_loop(
     core: Arc<Mutex<Option<JoinHandle<()>>>>,
     visibility: Arc<AtomicBool>,
     repaint_context: Arc<Mutex<Option<egui::Context>>>,
+    latest_status: Arc<Mutex<Status>>,
     ready_tx: SyncSender<std::result::Result<u32, String>>,
 ) -> Result<()> {
     let (tray, tray_menu, wallpaper_actions) = match create_tray(menu_entries) {
@@ -226,6 +230,7 @@ fn tray_message_loop(
     let quit_core = Arc::clone(&core);
     let event_visibility = Arc::clone(&visibility);
     let event_context = Arc::clone(&repaint_context);
+    let event_status = Arc::clone(&latest_status);
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         let id = event.id.0;
         match id.as_str() {
@@ -241,6 +246,7 @@ fn tray_message_loop(
                     UiEvent::OpenGeneral,
                     &event_visibility,
                     &event_context,
+                    &event_status,
                 );
             }
             WALLPAPER_ID => {
@@ -249,6 +255,7 @@ fn tray_message_loop(
                     UiEvent::OpenLibrary,
                     &event_visibility,
                     &event_context,
+                    &event_status,
                 );
             }
             QUIT_ID => {
@@ -269,6 +276,7 @@ fn tray_message_loop(
     let event_tx = ui_tx.clone();
     let event_visibility = Arc::clone(&visibility);
     let event_context = Arc::clone(&repaint_context);
+    let event_status = Arc::clone(&latest_status);
     TrayIconEvent::set_event_handler(Some(move |event| {
         use tray_icon::{MouseButton, TrayIconEvent};
         if matches!(
@@ -286,16 +294,23 @@ fn tray_message_loop(
                 UiEvent::OpenGeneral,
                 &event_visibility,
                 &event_context,
+                &event_status,
             );
         }
     }));
 
     let pending_status = Arc::new(Mutex::new(VecDeque::new()));
     let worker_status = Arc::clone(&pending_status);
+    let status_snapshot = Arc::clone(&latest_status);
     let status_worker = thread::Builder::new()
         .name("rusty-wallpaper-status".into())
         .spawn(move || {
             while let Ok(status) = status_rx.recv() {
+                if let Ok(mut latest) = status_snapshot.lock() {
+                    *latest = status.clone();
+                } else {
+                    break;
+                }
                 if let Ok(mut pending) = worker_status.lock() {
                     pending.push_back(status);
                 } else {
@@ -336,8 +351,8 @@ fn tray_message_loop(
             });
             if let Some(status) = latest {
                 tray_menu.update(&status);
-                let _ = ui_tx.send(UiEvent::Status(status));
                 if visibility.load(Ordering::Relaxed) {
+                    let _ = ui_tx.send(UiEvent::Status(status));
                     request_repaint(&repaint_context);
                 }
             }
@@ -405,8 +420,12 @@ fn show_settings(
     event: UiEvent,
     visibility: &AtomicBool,
     repaint_context: &Mutex<Option<egui::Context>>,
+    latest_status: &Mutex<Status>,
 ) {
     visibility.store(true, Ordering::Relaxed);
+    if let Ok(status) = latest_status.lock() {
+        let _ = ui_tx.send(UiEvent::Status(status.clone()));
+    }
     let _ = ui_tx.send(event);
     request_repaint(repaint_context);
 }
