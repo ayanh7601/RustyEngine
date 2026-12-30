@@ -321,7 +321,6 @@ fn log_candidates(snapshot: &Snapshot, display: &str) {
 }
 
 pub fn run(args: &Args) -> Result<(), String> {
-    let started = Instant::now();
     let window = Window::create()?;
 
     let backend = WindowsBackend::new(RealWin32);
@@ -370,6 +369,8 @@ pub fn run(args: &Args) -> Result<(), String> {
     let mut last_eval: Option<Instant> = None;
     let mut frames = 0u64;
 
+    // Time the run from here, so slow start-up (first wgpu init) does not use it up.
+    let started = Instant::now();
     while pump_messages() {
         if args.run_for.is_some_and(|limit| started.elapsed() >= limit) {
             break;
