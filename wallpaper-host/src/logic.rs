@@ -86,6 +86,8 @@ struct ConfigFile {
     pause_algorithm: ConfigAlgorithm,
     #[serde(default = "default_true")]
     battery_pause: bool,
+    #[serde(default = "default_true")]
+    hardware_acceleration: bool,
     #[serde(default = "default_poll_ms")]
     poll_interval_ms: u32,
 }
@@ -95,6 +97,7 @@ impl Default for ConfigFile {
         Self {
             pause_algorithm: ConfigAlgorithm::default(),
             battery_pause: true,
+            hardware_acceleration: true,
             poll_interval_ms: default_poll_ms(),
         }
     }
@@ -116,6 +119,7 @@ struct AppRuleFile {
 pub struct LoadedPauseConfig {
     pub config: PauseConfig,
     pub enabled: bool,
+    pub hardware_acceleration: bool,
     pub poll_interval: Duration,
 }
 
@@ -161,6 +165,7 @@ pub fn load_pause_config(args: &Args) -> Result<LoadedPauseConfig, String> {
             ..PauseConfig::default()
         },
         enabled: file.pause_algorithm != ConfigAlgorithm::Off,
+        hardware_acceleration: file.hardware_acceleration,
         poll_interval: Duration::from_millis(u64::from(file.poll_interval_ms.clamp(50, 10_000))),
     })
 }
@@ -257,6 +262,31 @@ mod tests {
     }
 
     #[test]
+    fn hardware_acceleration_defaults_to_enabled() {
+        assert!(
+            load_pause_config(&Args::default())
+                .unwrap()
+                .hardware_acceleration
+        );
+    }
+
+    #[test]
+    fn old_config_without_hardware_acceleration_defaults_to_enabled() {
+        let root =
+            std::env::temp_dir().join(format!("wallpaper-host-old-config-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("config.toml");
+        std::fs::write(&config_path, r#"pause_algorithm = "grid""#).unwrap();
+        let loaded = load_pause_config(&Args {
+            config: Some(config_path),
+            ..Args::default()
+        })
+        .unwrap();
+        assert!(loaded.hardware_acceleration);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn loads_config_and_app_rules_from_files() {
         let root =
             std::env::temp_dir().join(format!("wallpaper-host-config-{}", std::process::id()));
@@ -267,6 +297,7 @@ mod tests {
             &config_path,
             r#"pause_algorithm = "direct3d"
 battery_pause = false
+hardware_acceleration = false
 poll_interval_ms = 777
 "#,
         )
@@ -287,6 +318,7 @@ rule = "pause"
         .unwrap();
         assert_eq!(loaded.config.strategy, Strategy::GameMode);
         assert!(!loaded.config.battery_pause);
+        assert!(!loaded.hardware_acceleration);
         assert_eq!(loaded.poll_interval, Duration::from_millis(777));
         assert_eq!(loaded.config.app_rules.len(), 1);
         assert_eq!(loaded.config.app_rules[0].app_name, "game.exe");

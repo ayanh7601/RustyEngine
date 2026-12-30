@@ -22,6 +22,9 @@ pub struct Config {
     /// Mute audio.
     #[serde(default = "default_true")]
     pub mute: bool,
+    /// Use hardware video decoding when Windows provides it.
+    #[serde(default = "default_true")]
+    pub hardware_acceleration: bool,
     /// Poll interval for pause checks, in milliseconds.
     #[serde(default = "default_poll_ms")]
     pub poll_interval_ms: u32,
@@ -36,6 +39,7 @@ impl Default for Config {
             start_on_boot: false,
             battery_pause: true,
             mute: true,
+            hardware_acceleration: default_true(),
             poll_interval_ms: default_poll_ms(),
         }
     }
@@ -221,6 +225,7 @@ mod tests {
             start_on_boot: true,
             battery_pause: false,
             mute: false,
+            hardware_acceleration: false,
             poll_interval_ms: 500,
         };
         config.save_to(&path).unwrap();
@@ -238,6 +243,12 @@ mod tests {
             Config::load_from(&dir.0.join("missing.toml")),
             Config::default()
         );
+    }
+
+    #[test]
+    fn hardware_acceleration_defaults_to_enabled_for_existing_configs() {
+        let config: Config = toml::from_str(r#"pause_algorithm = "grid""#).unwrap();
+        assert!(config.hardware_acceleration);
     }
 
     #[test]

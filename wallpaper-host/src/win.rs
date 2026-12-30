@@ -286,11 +286,9 @@ fn open_media(path: &std::path::Path) -> Result<MediaDecoder, String> {
     MediaDecoder::open(path).map_err(|error| format!("could not decode media: {error}"))
 }
 
-/// GPU playback for video files, unless `RUSTY_CPU_VIDEO` is set.
+/// GPU playback for video files, using the adapter selected by Windows.
 fn start_gpu_video(window: &Window, path: &std::path::Path) -> Option<GpuVideo> {
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    let is_video = ["mp4", "m4v", "mov", "avi", "wmv", "mkv", "webm"].contains(&extension.as_str());
-    if !is_video || std::env::var_os("RUSTY_CPU_VIDEO").is_some() {
+    if !is_video_path(path) {
         return None;
     }
     match GpuVideo::open(window.0 .0 as isize, path) {
@@ -308,15 +306,38 @@ fn start_gpu_video(window: &Window, path: &std::path::Path) -> Option<GpuVideo> 
 fn start_playback(
     window: &Window,
     path: &std::path::Path,
+    hardware_acceleration: bool,
 ) -> Result<(Option<GpuVideo>, Option<MediaDecoder>), String> {
-    let gpu = start_gpu_video(window, path);
+    let gpu = if hardware_acceleration {
+        start_gpu_video(window, path)
+    } else {
+        None
+    };
     let media = if gpu.is_none() {
-        tracing::info!("media path: CPU MediaDecoder");
+        if is_video_path(path) {
+            if hardware_acceleration {
+                tracing::info!("video path: CPU MediaDecoder fallback");
+            } else {
+                tracing::info!("video path: CPU MediaDecoder (hardware acceleration disabled)");
+            }
+        } else {
+            tracing::info!("media path: CPU MediaDecoder");
+        }
         Some(open_media(path)?)
     } else {
         None
     };
     Ok((gpu, media))
+}
+
+fn is_video_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["mp4", "m4v", "mov", "avi", "wmv", "mkv", "webm"]
+                .iter()
+                .any(|video_extension| extension.eq_ignore_ascii_case(video_extension))
+        })
 }
 
 fn start_renderer(args: &Args, window: &Window) -> Option<Renderer> {
@@ -386,6 +407,7 @@ fn log_candidates(snapshot: &Snapshot, display: &str) {
 
 pub fn run(args: &Args) -> Result<(), String> {
     let loaded = logic::load_pause_config(args)?;
+    let hardware_acceleration = loaded.hardware_acceleration;
     let config = loaded.config;
     let pause_enabled = loaded.enabled;
     let evaluate_every = loaded.poll_interval;
@@ -419,7 +441,7 @@ pub fn run(args: &Args) -> Result<(), String> {
     let size = place(&window, bounds)?;
     log_progman_z_order(&shell, surface.hwnd());
     let (mut gpu, mut media) = match args.media.as_deref() {
-        Some(path) => start_playback(&window, path)?,
+        Some(path) => start_playback(&window, path, hardware_acceleration)?,
         None => (None, None),
     };
     // Declared after `window`, so it is dropped before the window is destroyed.
@@ -480,7 +502,7 @@ pub fn run(args: &Args) -> Result<(), String> {
             playback_released = true;
         } else if paused == Some(false) && playback_released {
             if let Some(path) = args.media.as_deref() {
-                (gpu, media) = start_playback(&window, path)?;
+                (gpu, media) = start_playback(&window, path, hardware_acceleration)?;
             }
             playback_released = false;
         }

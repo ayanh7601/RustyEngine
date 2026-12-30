@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::{Interface, GUID, PCWSTR, PROPVARIANT};
 use windows::Win32::Foundation::{HMODULE, HWND};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
     D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
@@ -13,9 +13,9 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory2, IDXGISwapChain1,
-    DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_ADAPTER_DESC, DXGI_PRESENT,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -182,26 +182,12 @@ impl GpuVideo {
 }
 
 fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext), MediaError> {
-    let (adapter, description) = select_adapter()?;
-    let d3d_adapter: windows::Win32::Graphics::Dxgi::IDXGIAdapter = adapter
-        .cast()
-        .map_err(context("using selected DXGI adapter"))?;
-    let name_end = description
-        .Description
-        .iter()
-        .position(|&character| character == 0)
-        .unwrap_or(description.Description.len());
-    tracing::info!(
-        adapter = %String::from_utf16_lossy(&description.Description[..name_end]),
-        dedicated_video_memory_mb = description.DedicatedVideoMemory / (1024 * 1024),
-        "selected D3D11 video adapter"
-    );
     let mut device = None;
     let mut device_context = None;
     unsafe {
         D3D11CreateDevice(
-            Some(&d3d_adapter),
-            D3D_DRIVER_TYPE_UNKNOWN,
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
             HMODULE::default(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
             None,
@@ -214,43 +200,25 @@ fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext), MediaError> {
     .map_err(context("creating D3D11 device"))?;
     let device = device.ok_or_else(|| missing("D3D11 device"))?;
     let device_context = device_context.ok_or_else(|| missing("D3D11 context"))?;
+    let dxgi_device: IDXGIDevice = device.cast().map_err(context("getting DXGI device"))?;
+    let adapter: IDXGIAdapter =
+        unsafe { dxgi_device.GetAdapter() }.map_err(context("getting D3D11 adapter"))?;
+    let description: DXGI_ADAPTER_DESC =
+        unsafe { adapter.GetDesc() }.map_err(context("reading D3D11 adapter description"))?;
+    let name_end = description
+        .Description
+        .iter()
+        .position(|&character| character == 0)
+        .unwrap_or(description.Description.len());
+    tracing::info!(
+        adapter = %String::from_utf16_lossy(&description.Description[..name_end]),
+        dedicated_video_memory_mb = description.DedicatedVideoMemory / (1024 * 1024),
+        "Windows selected D3D11 video adapter"
+    );
     // Media Foundation uses the device from its own threads.
     let multithread: ID3D11Multithread = device.cast().map_err(context("multithreading"))?;
     let _ = unsafe { multithread.SetMultithreadProtected(true) };
     Ok((device, device_context))
-}
-
-fn select_adapter() -> Result<(IDXGIAdapter1, DXGI_ADAPTER_DESC1), MediaError> {
-    let factory: IDXGIFactory1 =
-        unsafe { CreateDXGIFactory1() }.map_err(context("creating DXGI factory"))?;
-    let mut first_hardware = None;
-    let mut best_discrete: Option<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)> = None;
-    let mut index = 0;
-    loop {
-        let adapter = match unsafe { factory.EnumAdapters1(index) } {
-            Ok(adapter) => adapter,
-            Err(_) => break,
-        };
-        index += 1;
-        let description =
-            unsafe { adapter.GetDesc1() }.map_err(context("reading DXGI adapter description"))?;
-        if description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-            continue;
-        }
-        if first_hardware.is_none() {
-            first_hardware = Some((adapter.clone(), description));
-        }
-        if description.DedicatedVideoMemory > 0
-            && best_discrete.as_ref().is_none_or(|(_, current)| {
-                description.DedicatedVideoMemory > current.DedicatedVideoMemory
-            })
-        {
-            best_discrete = Some((adapter, description));
-        }
-    }
-    best_discrete
-        .or(first_hardware)
-        .ok_or_else(|| missing("non-software DXGI adapter"))
 }
 
 fn create_manager(device: &ID3D11Device) -> Result<IMFDXGIDeviceManager, MediaError> {

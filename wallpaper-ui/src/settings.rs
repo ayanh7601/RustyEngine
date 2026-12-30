@@ -563,6 +563,12 @@ impl SettingsApp {
     }
 
     fn performance(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(
+            &mut self.config.hardware_acceleration,
+            "Use hardware acceleration when available",
+        );
+        ui.weak("When enabled, Windows chooses the hardware video decoder and GPU.");
+        ui.add_space(12.0);
         ui.heading("Pause algorithm");
         for (algorithm, label) in [
             (
