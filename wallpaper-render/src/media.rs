@@ -107,6 +107,11 @@ impl MediaDecoder {
         })
     }
 
+    /// How long the caller can sleep before the next frame is due.
+    pub fn until_due(&self) -> Duration {
+        self.next_due.saturating_duration_since(Instant::now())
+    }
+
     pub fn next_frame(&mut self) -> Result<Option<MediaFrame>, MediaError> {
         if Instant::now() < self.next_due {
             return Ok(None);
@@ -132,11 +137,20 @@ impl MediaDecoder {
                     None => (None, Duration::ZERO),
                 }
             }
-            Source::Video(video) => (video.next_frame()?, Duration::from_millis(33)),
+            Source::Video(video) => match video.next_frame()? {
+                Some((frame, delay)) => (Some(frame), delay),
+                None => (None, Duration::ZERO),
+            },
         };
-        if frame.is_some() {
-            self.next_due = Instant::now() + delay;
-        }
+        // Advance from the previous deadline so decode and sleep time do not
+        // accumulate. Start over after a pause or a long stall.
+        let now = Instant::now();
+        let base = if now.saturating_duration_since(self.next_due) < Duration::from_millis(100) {
+            self.next_due
+        } else {
+            now
+        };
+        self.next_due = base + delay;
         Ok(frame)
     }
 }
@@ -273,7 +287,7 @@ impl VideoDecoder {
         Ok((reader, width, height, bottom_up))
     }
 
-    fn next_frame(&mut self) -> Result<Option<MediaFrame>, MediaError> {
+    fn next_frame(&mut self) -> Result<Option<(MediaFrame, Duration)>, MediaError> {
         use windows::Win32::Media::MediaFoundation::{
             MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
         };
@@ -324,11 +338,20 @@ impl VideoDecoder {
             let bgra = pixels.ok_or_else(|| {
                 MediaError::Foundation("decoded video frame was shorter than expected".into())
             })?;
-            return Ok(Some(MediaFrame {
+            // Sample durations are in 100 ns units. Fall back to 30 fps.
+            let delay = unsafe { sample.GetSampleDuration() }
+                .ok()
+                .and_then(|ticks| u64::try_from(ticks).ok())
+                .filter(|&ticks| ticks > 0)
+                .map_or(Duration::from_millis(33), |ticks| {
+                    Duration::from_nanos(ticks.saturating_mul(100))
+                });
+            let frame = MediaFrame {
                 width: self.width,
                 height: self.height,
                 bgra,
-            }));
+            };
+            return Ok(Some((frame, delay)));
         }
     }
 }

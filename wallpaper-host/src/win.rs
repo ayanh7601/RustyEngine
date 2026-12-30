@@ -481,8 +481,13 @@ pub fn run(args: &Args) -> Result<(), String> {
                 }
             }
         }
-        // Vsync may already have used up the frame time.
-        std::thread::sleep(FRAME.saturating_sub(frame_start.elapsed()));
+        // Vsync may already have used up the frame time. Media wakes when its
+        // next frame is due.
+        let wait = match media.as_ref() {
+            Some(media) if paused != Some(true) => media.until_due().min(FRAME),
+            _ => FRAME.saturating_sub(frame_start.elapsed()),
+        };
+        std::thread::sleep(wait);
     }
 
     // Explorer destroys child windows when it restarts. Recovery is not wired yet.
