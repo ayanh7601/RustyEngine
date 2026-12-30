@@ -9,6 +9,7 @@ use eframe::egui;
 use muda::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use std::collections::HashMap;
 use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
 use tray_icon::menu::MenuEvent;
 use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
 
@@ -78,6 +79,9 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
         config_path.clone(),
         AppRules::path_for_config(&config_path),
     );
+    // Shared with the tray's Quit item, which cannot rely on the UI loop: a
+    // hidden window may not be redrawn.
+    let core = Arc::new(Mutex::new(Some(core)));
     command_tx.send(Command::UpdateConfig(config.clone()))?;
     command_tx.send(Command::UpdateAppRules(rules.clone()))?;
     if let Some(wallpaper) = config.wallpaper.clone() {
@@ -129,6 +133,8 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
 
     let event_tx = ui_tx.clone();
     let actions = wallpaper_actions;
+    let quit_tx = command_tx.clone();
+    let quit_core = Arc::clone(&core);
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         let id = event.id.0;
         let event = match id.as_str() {
@@ -136,7 +142,14 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
             RESUME_ID => UiEvent::Core(Command::ResumeWallpaper),
             SETTINGS_ID => UiEvent::OpenGeneral,
             WALLPAPER_ID => UiEvent::OpenLibrary,
-            QUIT_ID => UiEvent::Quit,
+            QUIT_ID => {
+                // Wait for the core to stop the wallpaper host before exiting.
+                let _ = quit_tx.send(Command::Quit);
+                if let Some(core) = quit_core.lock().ok().and_then(|mut core| core.take()) {
+                    let _ = core.join();
+                }
+                std::process::exit(0);
+            }
             _ => match actions.get(&id) {
                 Some(path) => UiEvent::Core(Command::StartWallpaper(path.clone())),
                 None => return,
@@ -201,8 +214,10 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
         }),
     );
     let _ = command_tx.send(Command::Quit);
-    core.join()
-        .map_err(|_| anyhow::anyhow!("wallpaper core thread panicked"))?;
+    if let Some(core) = core.lock().ok().and_then(|mut core| core.take()) {
+        core.join()
+            .map_err(|_| anyhow::anyhow!("wallpaper core thread panicked"))?;
+    }
     drop(tray);
     result.map_err(|error| anyhow::anyhow!("running RustyWallpaper settings window: {error:?}"))
 }

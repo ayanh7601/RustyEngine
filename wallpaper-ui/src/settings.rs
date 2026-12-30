@@ -13,7 +13,6 @@ pub(crate) enum UiEvent {
     OpenLibrary,
     OpenGeneral,
     Core(Command),
-    Quit,
 }
 
 pub(crate) struct SettingsLaunch {
@@ -55,7 +54,6 @@ pub(crate) struct SettingsApp {
     config_path: PathBuf,
     rules_path: PathBuf,
     tray_menu: TrayMenuState,
-    quitting: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,7 +118,6 @@ impl SettingsApp {
             config_path: launch.config_path,
             rules_path: launch.rules_path,
             tray_menu: launch.tray_menu,
-            quitting: false,
         }
     }
 
@@ -687,10 +684,6 @@ impl eframe::App for SettingsApp {
                 UiEvent::Core(command) => {
                     let _ = self.command_tx.send(command);
                 }
-                UiEvent::Quit => {
-                    let _ = self.command_tx.send(Command::Quit);
-                    self.quitting = true;
-                }
             }
         }
         if ctx.input(|input| input.viewport().close_requested()) {
@@ -747,9 +740,6 @@ impl eframe::App for SettingsApp {
             });
         self.add_dialog(ctx);
         self.confirm_remove_dialog(ctx);
-        if self.quitting {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 }
