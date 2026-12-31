@@ -295,6 +295,7 @@ fn is_video_path(path: &std::path::Path) -> bool {
 
 pub fn run(args: &Args) -> Result<(), String> {
     let settings = Settings::load(args.config.as_deref(), args.app_rules.as_deref())?;
+    tracing::info!(strategy = ?settings.pause_algorithm, "pause configuration loaded");
     let hardware_acceleration = settings.hardware_acceleration;
     let window = Window::create(true)?;
 

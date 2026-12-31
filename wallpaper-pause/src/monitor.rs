@@ -118,7 +118,9 @@ impl Monitor {
 
         let status = self.latch.reason.clone().unwrap_or_default();
         if self.reported.as_ref() != Some(&status) {
-            tracing::info!("pause reason: {status:?}");
+            // The smoke tests look for this line.
+            let paused = !status.is_empty();
+            tracing::info!("pause decision: paused={paused} reason={status:?}");
             if let Some(config) = &self.config {
                 if let Err(error) = std::fs::write(status_file(config), &status) {
                     tracing::warn!(%error, "could not report pause status");

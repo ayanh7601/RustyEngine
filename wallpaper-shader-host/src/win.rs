@@ -275,6 +275,7 @@ fn render(renderer: &mut Renderer) -> Result<(), RenderError> {
 
 pub fn run(args: &Args) -> Result<(), String> {
     let settings = Settings::load(args.config.as_deref(), args.app_rules.as_deref())?;
+    tracing::info!(strategy = ?settings.pause_algorithm, "pause configuration loaded");
     // On the raised desktop (Windows 11 24H2+), GDI painting only shows in a
     // layered child. Media is always painted with GDI.
     let window = Window::create(args.no_wgpu)?;
