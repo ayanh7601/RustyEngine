@@ -53,6 +53,7 @@ pub(crate) struct SettingsApp {
     config_path: PathBuf,
     rules_path: PathBuf,
     visible: bool,
+    first_frame: bool,
     visibility: Arc<AtomicBool>,
 }
 
@@ -116,6 +117,7 @@ impl SettingsApp {
             config_path: launch.config_path,
             rules_path: launch.rules_path,
             visible: launch.show_settings,
+            first_frame: true,
             visibility: launch.visibility,
         }
     }
@@ -702,6 +704,13 @@ impl eframe::App for SettingsApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.visible = false;
             self.visibility.store(false, Ordering::Relaxed);
+        }
+
+        // eframe shows the window after the first frame even if it was created
+        // with `with_visible(false)`. Viewport commands run after that, so this
+        // hides it again when the app is meant to start in the tray.
+        if std::mem::take(&mut self.first_frame) && !self.visibility.load(Ordering::Relaxed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
         // The tray can make the window visible before its Open event is handled.

@@ -7,14 +7,15 @@ use crate::LaunchOptions;
 use anyhow::{anyhow, Context, Result};
 use eframe::egui;
 use muda::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use tray_icon::menu::MenuEvent;
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging as wm;
 
@@ -98,6 +99,7 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
     let visibility = Arc::new(AtomicBool::new(show_settings));
     let repaint_context = Arc::new(Mutex::new(None));
     let latest_status = Arc::new(Mutex::new(Status::Stopped));
+    let window_handle = Arc::new(AtomicIsize::new(0));
     let menu_entries = items
         .iter()
         .enumerate()
@@ -114,6 +116,7 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
     let tray_context = Arc::clone(&repaint_context);
     let tray_latest_status = Arc::clone(&latest_status);
     let tray_core = Arc::clone(&core);
+    let tray_window = Arc::clone(&window_handle);
     let tray_commands = command_tx.clone();
     let tray_thread = thread::Builder::new()
         .name("rusty-wallpaper-tray".into())
@@ -127,6 +130,7 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
                 tray_visibility,
                 tray_context,
                 tray_latest_status,
+                tray_window,
                 tray_ready_tx,
             )
         })?;
@@ -176,6 +180,11 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
         native_options,
         Box::new(move |creation_context_arg| {
             crate::theme::apply(&creation_context_arg.egui_ctx);
+            if let Ok(RawWindowHandle::Win32(handle)) =
+                creation_context_arg.window_handle().map(|h| h.as_raw())
+            {
+                window_handle.store(handle.hwnd.get(), Ordering::Relaxed);
+            }
             if let Ok(mut slot) = creation_context.lock() {
                 *slot = Some(creation_context_arg.egui_ctx.clone());
             }
@@ -207,6 +216,7 @@ fn tray_message_loop(
     visibility: Arc<AtomicBool>,
     repaint_context: Arc<Mutex<Option<egui::Context>>>,
     latest_status: Arc<Mutex<Status>>,
+    window_handle: Arc<AtomicIsize>,
     ready_tx: SyncSender<std::result::Result<u32, String>>,
 ) -> Result<()> {
     let (tray, tray_menu, wallpaper_actions) = match create_tray(menu_entries) {
@@ -231,6 +241,7 @@ fn tray_message_loop(
     let event_visibility = Arc::clone(&visibility);
     let event_context = Arc::clone(&repaint_context);
     let event_status = Arc::clone(&latest_status);
+    let event_window = Arc::clone(&window_handle);
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         let id = event.id.0;
         match id.as_str() {
@@ -247,6 +258,7 @@ fn tray_message_loop(
                     &event_visibility,
                     &event_context,
                     &event_status,
+                    &event_window,
                 );
             }
             WALLPAPER_ID => {
@@ -256,6 +268,7 @@ fn tray_message_loop(
                     &event_visibility,
                     &event_context,
                     &event_status,
+                    &event_window,
                 );
             }
             QUIT_ID => {
@@ -277,6 +290,7 @@ fn tray_message_loop(
     let event_visibility = Arc::clone(&visibility);
     let event_context = Arc::clone(&repaint_context);
     let event_status = Arc::clone(&latest_status);
+    let event_window = Arc::clone(&window_handle);
     TrayIconEvent::set_event_handler(Some(move |event| {
         use tray_icon::{MouseButton, TrayIconEvent};
         if matches!(
@@ -295,6 +309,7 @@ fn tray_message_loop(
                 &event_visibility,
                 &event_context,
                 &event_status,
+                &event_window,
             );
         }
     }));
@@ -421,13 +436,33 @@ fn show_settings(
     visibility: &AtomicBool,
     repaint_context: &Mutex<Option<egui::Context>>,
     latest_status: &Mutex<Status>,
+    window_handle: &AtomicIsize,
 ) {
     visibility.store(true, Ordering::Relaxed);
     if let Ok(status) = latest_status.lock() {
         let _ = ui_tx.send(UiEvent::Status(status.clone()));
     }
     let _ = ui_tx.send(event);
+    // A hidden window gets no redraws on Windows, so the UI loop would never
+    // see the event above. Show the window from here to wake it.
+    reveal_window(window_handle.load(Ordering::Relaxed));
     request_repaint(repaint_context);
+}
+
+fn reveal_window(handle: isize) {
+    if handle == 0 {
+        return;
+    }
+    let window = HWND(handle as *mut _);
+    unsafe {
+        let command = if wm::IsIconic(window).as_bool() {
+            wm::SW_RESTORE
+        } else {
+            wm::SW_SHOW
+        };
+        let _ = wm::ShowWindow(window, command);
+        let _ = wm::SetForegroundWindow(window);
+    }
 }
 
 fn request_repaint(repaint_context: &Mutex<Option<egui::Context>>) {
