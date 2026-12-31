@@ -22,6 +22,7 @@ egui = "0.31"
 raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false, features = ["png"] }
 wallpaper-render = { path = "../wallpaper-render" }
+wallpaper-pause = { path = "../wallpaper-pause" }
 windows = { version = "0.58", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_Foundation",

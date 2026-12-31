@@ -4221,6 +4221,7 @@ name = "wallpaper-pause"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "toml 0.8.2",
  "tracing",
  "windows 0.58.0",
 ]
@@ -4272,6 +4273,7 @@ dependencies = [
  "toml 0.8.2",
  "tracing",
  "tray-icon",
+ "wallpaper-pause",
  "wallpaper-render",
  "windows 0.58.0",
 ]

@@ -7,7 +7,6 @@ pub fn state_label(status: &Status) -> &'static str {
         Status::Stopped => "Stopped",
         Status::Playing { .. } => "Playing",
         Status::Paused { .. } => "Paused",
-        Status::GameModeExit => "Game Mode",
         Status::Failed { .. } => "Failed",
     }
 }
@@ -28,7 +27,7 @@ mod tests {
 
     #[test]
     fn labels_state_and_algorithm() {
-        assert_eq!(state_label(&Status::GameModeExit), "Game Mode");
+        assert_eq!(state_label(&Status::Stopped), "Stopped");
         assert_eq!(algorithm_label(PauseAlgorithm::Off), "Off");
     }
 }

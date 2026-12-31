@@ -3,15 +3,13 @@ name = "wallpaper-pause"
 version = "0.1.0"
 edition = "2021"
 
-[features]
-serde = ["dep:serde"]
-
 [dependencies]
-serde = { version = "1", features = ["derive"], optional = true }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tracing = "0.1"
 
 # Only the adapter touches Win32, so the pure core has no `windows` on Linux.
 [target.'cfg(windows)'.dependencies]
-tracing = "0.1"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

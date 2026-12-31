@@ -10,9 +10,21 @@ pub struct Config {
     /// Pause algorithm: foreground, all_process, direct3d, grid, off.
     #[serde(default)]
     pub pause_algorithm: PauseAlgorithm,
-    /// Pause smoothing range (0.0–0.5, UI shows 0–30%).
-    #[serde(default = "default_smoothing")]
-    pub pause_smoothing: f32,
+    /// Pause while a game is running.
+    #[serde(default)]
+    pub game_mode: bool,
+    #[serde(default = "default_true")]
+    pub game_mode_borderless: bool,
+    /// Executable names always treated as games.
+    #[serde(default)]
+    pub games: Vec<String>,
+    #[serde(default)]
+    pub battery_saver_pause: bool,
+    #[serde(default)]
+    pub remote_desktop_pause: bool,
+    /// How long the screen must stay clear before playback resumes.
+    #[serde(default = "default_resume_delay")]
+    pub resume_delay_ms: u32,
     /// Start at login.
     #[serde(default)]
     pub start_on_boot: bool,
@@ -35,7 +47,12 @@ impl Default for Config {
         Self {
             wallpaper: None,
             pause_algorithm: PauseAlgorithm::default(),
-            pause_smoothing: default_smoothing(),
+            game_mode: false,
+            game_mode_borderless: true,
+            games: Vec::new(),
+            battery_saver_pause: false,
+            remote_desktop_pause: false,
+            resume_delay_ms: default_resume_delay(),
             start_on_boot: false,
             battery_pause: true,
             mute: true,
@@ -59,7 +76,10 @@ impl Config {
         match std::fs::read_to_string(path) {
             Ok(text) => match toml::from_str::<Self>(&text) {
                 Ok(mut config) => {
-                    config.pause_smoothing = config.pause_smoothing.clamp(0.0, 0.5);
+                    if config.pause_algorithm == PauseAlgorithm::Direct3d {
+                        config.pause_algorithm = PauseAlgorithm::Grid;
+                        config.game_mode = true;
+                    }
                     config
                 }
                 Err(error) => {
@@ -175,8 +195,8 @@ fn save_toml<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
     std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
 }
 
-fn default_smoothing() -> f32 {
-    0.0
+fn default_resume_delay() -> u32 {
+    500
 }
 
 fn default_true() -> bool {
@@ -221,7 +241,12 @@ mod tests {
         let config = Config {
             wallpaper: Some(PathBuf::from("scenes/aurora")),
             pause_algorithm: PauseAlgorithm::Grid,
-            pause_smoothing: 0.2,
+            game_mode: true,
+            game_mode_borderless: true,
+            games: vec!["cs2.exe".into()],
+            battery_saver_pause: true,
+            remote_desktop_pause: true,
+            resume_delay_ms: 900,
             start_on_boot: true,
             battery_pause: false,
             mute: false,

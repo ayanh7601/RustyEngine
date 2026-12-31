@@ -1,116 +1,106 @@
-//! The pause decision, modelled on Lively at commit bbffe033.
+//! One ordered list of checks. The first that matches is the reason.
 
+use crate::settings::{Algorithm, Settings};
 use crate::types::*;
-use std::collections::HashMap;
 
-pub fn evaluate(snapshot: &Snapshot, config: &PauseConfig) -> PauseDecision {
-    if gated(snapshot, config) {
-        return PauseDecision::PauseAll;
-    }
-    // "All displays covered" would be vacuously true for an empty list.
-    if snapshot.displays.is_empty() {
-        return PauseDecision::PlayAll;
-    }
-    aggregate(per_display(snapshot, config), config)
-}
-
-/// Step 0: conditions that pause everything.
-fn gated(snapshot: &Snapshot, config: &PauseConfig) -> bool {
+/// Why the wallpaper on `display` should pause, or `None` to keep playing.
+pub fn evaluate(snapshot: &Snapshot, settings: &Settings, display: &str) -> Option<String> {
     let system = &snapshot.system;
-    (config.battery_pause && !system.ac_online)
-        || (config.battery_saver_pause && system.battery_saver_on)
-        || (config.remote_desktop_pause && system.is_remote_session)
-        || snapshot.windows.iter().filter(|w| eligible(w)).any(|w| {
-            let name = w.process_name.to_lowercase();
-            config
-                .app_rules
-                .iter()
-                .any(|r| r.action == AppAction::Pause && r.app_name.to_lowercase() == name)
-        })
-}
+    if settings.battery_pause && !system.ac_online {
+        return Some("running on battery".into());
+    }
+    if settings.battery_saver_pause && system.battery_saver_on {
+        return Some("battery saver is on".into());
+    }
+    if settings.remote_desktop_pause && system.is_remote_session {
+        return Some("remote desktop session".into());
+    }
 
-/// Step 1.
-fn eligible(w: &WindowSnapshot) -> bool {
-    w.is_visible
-        && !w.is_cloaked
-        && !w.is_layered
-        && !w.is_minimized
-        && !w.is_tool_window
-        && (!w.is_noactivate || w.is_appwindow)
-        && w.has_valid_rect
-        && w.has_title
-        && w.is_top_level
-}
-
-/// Step 2.
-fn per_display(snapshot: &Snapshot, config: &PauseConfig) -> HashMap<MonitorId, bool> {
-    let system = &snapshot.system;
-    let foreground = system.foreground_hwnd.and_then(|fg| {
-        snapshot
-            .windows
+    let rule = |w: &WindowSnapshot| {
+        let name = w.process_name.to_lowercase();
+        settings
+            .rules
             .iter()
-            .find(|w| w.hwnd == fg && eligible(w))
-    });
-
-    snapshot
-        .displays
+            .find(|r| r.app == name)
+            .map(|r| r.pause)
+    };
+    let open: Vec<&WindowSnapshot> = snapshot
+        .windows
         .iter()
-        .map(|d| {
-            let windows = || {
-                snapshot
-                    .windows
-                    .iter()
-                    .filter(|w| eligible(w) && w.monitor == d.id)
-            };
-            let fills = |w: &WindowSnapshot| w.is_maximized || covers(w.rect, d.display_rect);
-            let paused = match config.strategy {
-                Strategy::Grid => {
-                    windows().any(fills)
-                        || grid_covered(
-                            d.working_area,
-                            windows().map(|w| w.rect),
-                            config.tile_size,
-                            config.threshold,
-                        )
-                }
-                Strategy::AllProcess => windows().any(fills),
-                Strategy::ForegroundProcess => foreground.is_some_and(|w| {
-                    w.monitor == d.id
-                        && config.fullscreen_pause
-                        && (config.focused_app_pause || covers(w.rect, d.display_rect))
-                }),
-                Strategy::GameMode => {
-                    system.notification_state == Some(NotificationState::RunningD3dFullScreen)
-                }
-            };
-            (d.id.clone(), paused)
+        .filter(|w| {
+            w.is_visible
+                && !w.is_cloaked
+                && !w.is_minimized
+                && !w.is_tool_window
+                && w.has_valid_rect
         })
-        .collect()
-}
-
-/// Step 3.
-fn aggregate(map: HashMap<MonitorId, bool>, config: &PauseConfig) -> PauseDecision {
-    let display_pause = match config.arrangement {
-        Arrangement::Duplicate => DisplayPause::All,
-        _ => config.display_pause,
-    };
-    let all = |paused| {
-        if paused {
-            PauseDecision::PauseAll
-        } else {
-            PauseDecision::PlayAll
-        }
-    };
-    match display_pause {
-        DisplayPause::All => all(map.values().any(|&p| p)),
-        DisplayPause::Per if config.arrangement == Arrangement::Span => {
-            all(map.values().all(|&p| p))
-        }
-        DisplayPause::Per => PauseDecision::PerDisplay(map),
+        .collect();
+    if let Some(w) = open.iter().find(|w| rule(w) == Some(true)) {
+        return Some(format!("{} is open", w.process_name));
     }
+    let front = open
+        .iter()
+        .find(|w| Some(w.hwnd) == system.foreground_hwnd)
+        .copied();
+    let front_ignored = front.is_some_and(|w| rule(w) == Some(false));
+    let open: Vec<_> = open.into_iter().filter(|w| rule(w).is_none()).collect();
+    let front = front.filter(|_| !front_ignored);
+
+    if settings.game_mode {
+        if !front_ignored
+            && system.notification_state == Some(NotificationState::RunningD3dFullScreen)
+        {
+            return Some("Game Mode: exclusive fullscreen".into());
+        }
+        let listed = open.iter().find(|w| {
+            let mut games = settings.games.iter();
+            games.any(|game| game.eq_ignore_ascii_case(&w.process_name))
+        });
+        if let Some(w) = listed {
+            return Some(format!("Game Mode: {}", w.process_name));
+        }
+        // The desktop (explorer) always covers the screen, so it never counts.
+        let borderless = front.filter(|w| {
+            settings.game_mode_borderless
+                && !w.process_name.eq_ignore_ascii_case("explorer.exe")
+                && snapshot.displays.iter().any(|d| {
+                    let (a, b) = (w.rect, d.display_rect);
+                    a.x <= b.x && a.y <= b.y && a.x + a.w >= b.x + b.w && a.y + a.h >= b.y + b.h
+                })
+        });
+        if let Some(w) = borderless {
+            return Some(format!("Game Mode: fullscreen {}", w.process_name));
+        }
+    }
+
+    let screen = snapshot.displays.iter().find(|d| d.id == display)?;
+    // Windows that count towards covering this display.
+    let here: Vec<_> = open
+        .iter()
+        .filter(|w| {
+            w.monitor == display
+                && !w.is_layered
+                && (!w.is_noactivate || w.is_appwindow)
+                && w.has_title
+                && w.is_top_level
+        })
+        .collect();
+    let fills = |w: &WindowSnapshot| w.is_maximized || covers(w.rect, screen.display_rect);
+    let filled_by = match settings.pause_algorithm {
+        Algorithm::Off => return None,
+        Algorithm::Foreground => here
+            .iter()
+            .find(|w| Some(w.hwnd) == system.foreground_hwnd && fills(w)),
+        _ => here.iter().find(|w| fills(w)),
+    };
+    if let Some(w) = filled_by {
+        return Some(format!("{} fills the screen", w.process_name));
+    }
+    let tiled = settings.pause_algorithm == Algorithm::Grid
+        && grid_covered(screen.working_area, here.iter().map(|w| w.rect).collect());
+    tiled.then(|| "windows cover the desktop".into())
 }
 
-/// Half-open edges, widened to i64 so extreme coordinates cannot overflow.
 fn intersection_area(a: Rect, b: Rect) -> i64 {
     let side = |a0: i32, al: i32, b0: i32, bl: i32| {
         let end = (i64::from(a0) + i64::from(al)).min(i64::from(b0) + i64::from(bl));
@@ -125,34 +115,111 @@ fn covers(window: Rect, display: Rect) -> bool {
     area > 0 && intersection_area(window, display) * 100 >= area * 95
 }
 
-/// Union coverage in tiles. A tile touched at all counts as covered. Edge tiles
-/// are clipped to the area, so windows outside it cover nothing.
-fn grid_covered(
-    area: Rect,
-    windows: impl Iterator<Item = Rect>,
-    tile_size: u32,
-    threshold: f32,
-) -> bool {
-    let tile = i32::try_from(tile_size.max(1)).unwrap_or(i32::MAX);
+/// At least 95% of the 50px tiles are touched by some window.
+fn grid_covered(area: Rect, windows: Vec<Rect>) -> bool {
+    const TILE: i32 = 50;
     if area.w <= 0 || area.h <= 0 {
         return false;
     }
-    let cols = (area.w - 1) / tile + 1;
-    let rows = (area.h - 1) / tile + 1;
-    let windows: Vec<Rect> = windows.collect();
-
-    let mut covered = 0u64;
+    let (cols, rows) = ((area.w - 1) / TILE + 1, (area.h - 1) / TILE + 1);
+    let mut covered = 0i64;
     for row in 0..rows {
         for col in 0..cols {
             let cell = Rect {
-                x: area.x + col * tile,
-                y: area.y + row * tile,
-                w: tile.min(area.w - col * tile),
-                h: tile.min(area.h - row * tile),
+                x: area.x + col * TILE,
+                y: area.y + row * TILE,
+                w: TILE.min(area.w - col * TILE),
+                h: TILE.min(area.h - row * TILE),
             };
-            covered += u64::from(windows.iter().any(|&w| intersection_area(w, cell) > 0));
+            covered += i64::from(windows.iter().any(|&w| intersection_area(w, cell) > 0));
         }
     }
-    let total = cols as u64 * rows as u64;
-    (total - covered) as f32 / total as f32 <= threshold
+    covered * 100 >= i64::from(cols) * i64::from(rows) * 95
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Rule;
+
+    const SCREEN: Rect = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1080,
+    };
+
+    fn snapshot(process: &str, rect: Rect) -> Snapshot {
+        Snapshot {
+            displays: vec![DisplaySnapshot {
+                id: "one".into(),
+                display_rect: SCREEN,
+                working_area: Rect { h: 1032, ..SCREEN },
+            }],
+            windows: vec![WindowSnapshot {
+                hwnd: 1,
+                rect,
+                monitor: "one".into(),
+                is_visible: true,
+                is_cloaked: false,
+                is_layered: false,
+                is_minimized: false,
+                is_tool_window: false,
+                is_noactivate: false,
+                is_appwindow: true,
+                has_valid_rect: true,
+                has_title: true,
+                is_top_level: true,
+                is_maximized: false,
+                process_name: process.into(),
+            }],
+            system: SystemSnapshot {
+                foreground_hwnd: Some(1),
+                ac_online: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    const SMALL: Rect = Rect {
+        w: 400,
+        h: 300,
+        ..SCREEN
+    };
+
+    fn run(snapshot: &Snapshot, settings: &Settings) -> Option<String> {
+        evaluate(snapshot, settings, "one")
+    }
+
+    #[test]
+    fn window_algorithms() {
+        let mut settings = Settings::default();
+        assert_eq!(run(&snapshot("a.exe", SMALL), &settings), None);
+        assert!(run(&snapshot("a.exe", SCREEN), &settings).is_some());
+        settings.pause_algorithm = Algorithm::Off;
+        assert_eq!(run(&snapshot("a.exe", SCREEN), &settings), None);
+    }
+
+    #[test]
+    fn system_rules_and_game_mode() {
+        let mut settings = Settings {
+            pause_algorithm: Algorithm::Off,
+            game_mode: true,
+            games: vec!["Game.exe".into()],
+            ..Default::default()
+        };
+        assert!(run(&snapshot("game.exe", SMALL), &settings).is_some());
+        assert!(run(&snapshot("a.exe", SCREEN), &settings).is_some());
+        assert_eq!(run(&snapshot("explorer.exe", SCREEN), &settings), None);
+        settings.rules = vec![Rule {
+            app: "a.exe".into(),
+            pause: false,
+        }];
+        assert_eq!(run(&snapshot("a.exe", SCREEN), &settings), None);
+        settings.rules[0].pause = true;
+        assert!(run(&snapshot("a.exe", SMALL), &settings).is_some());
+        let mut unplugged = snapshot("b.exe", SMALL);
+        unplugged.system.ac_online = false;
+        assert!(run(&unplugged, &settings).is_some());
+    }
 }

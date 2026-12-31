@@ -19,7 +19,6 @@ pub enum Status {
     Stopped,
     Playing { scene: PathBuf },
     Paused { reason: String },
-    GameModeExit,
     Failed { reason: String },
 }
 

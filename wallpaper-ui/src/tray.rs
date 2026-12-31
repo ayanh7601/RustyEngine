@@ -44,8 +44,10 @@ impl TrayMenuState {
                     .to_string_lossy();
                 (format!("Status: Playing — {name}"), true, false)
             }
-            Status::Paused { .. } => ("Status: Paused".to_owned(), false, true),
-            Status::GameModeExit => ("Status: Stopped".to_owned(), false, false),
+            Status::Paused { reason } => {
+                let by_user = reason == wallpaper_pause::USER_PAUSE;
+                (format!("Status: Paused ({reason})"), !by_user, by_user)
+            }
             Status::Failed { reason } => (format!("Status: Failed — {reason}"), false, false),
         };
         self.status.set_text(&text);
@@ -59,7 +61,7 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
     let config_path = options.config_path.unwrap_or(default_config_path);
     let first_launch = !config_path.exists();
     let show_settings = options.show_settings || (first_launch && !options.start_hidden);
-    let mut config = Config::load_from(&config_path);
+    let config = Config::load_from(&config_path);
     let rules_path = AppRules::path_for_config(&config_path);
     let mut rules = AppRules::load_from(&rules_path);
     let data_dir = config_path
@@ -75,7 +77,6 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
     } else if !rules_path.exists() {
         AppRules::save_to(&rules_path, &rules)?;
     }
-    config.pause_smoothing = config.pause_smoothing.clamp(0.0, 0.5);
     let items = scan_all_library_items(config.wallpaper.as_deref());
 
     let (command_tx, command_rx) = channel();

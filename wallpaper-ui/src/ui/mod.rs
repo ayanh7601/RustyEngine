@@ -4,7 +4,12 @@ use crate::format::{algorithm_label, state_label};
 use crate::{theme, PauseAlgorithm};
 use eframe::egui::{self, Color32, RichText};
 
-pub fn status_bar(ui: &mut egui::Ui, status: &Status, wallpaper: &str, algorithm: PauseAlgorithm) -> Option<Command> {
+pub fn status_bar(
+    ui: &mut egui::Ui,
+    status: &Status,
+    wallpaper: &str,
+    algorithm: PauseAlgorithm,
+) -> Option<Command> {
     let mut command = None;
     ui.horizontal(|ui| {
         let (color, host) = match status {
@@ -17,16 +22,19 @@ pub fn status_bar(ui: &mut egui::Ui, status: &Status, wallpaper: &str, algorithm
         if let Status::Failed { reason } | Status::Paused { reason } = status {
             state.on_hover_text(reason);
         }
+        if let Status::Paused { reason } = status {
+            ui.weak(reason);
+        }
         ui.separator();
         ui.label(wallpaper);
         ui.separator();
         ui.weak(format!("Auto-pause: {}", algorithm_label(algorithm)));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let paused = matches!(status, Status::Paused { .. });
-            let live = paused || matches!(status, Status::Playing { .. });
-            let label = if paused { "Resume" } else { "Pause" };
+            let by_user = matches!(status, Status::Paused { reason } if reason == wallpaper_pause::USER_PAUSE);
+            let live = matches!(status, Status::Paused { .. }) || matches!(status, Status::Playing { .. });
+            let label = if by_user { "Resume" } else { "Pause" };
             if ui.add_enabled(live, theme::primary(label)).clicked() {
-                command = Some(if paused { Command::ResumeWallpaper } else { Command::PauseWallpaper });
+                command = Some(if by_user { Command::ResumeWallpaper } else { Command::PauseWallpaper });
             }
             ui.weak(host);
         });

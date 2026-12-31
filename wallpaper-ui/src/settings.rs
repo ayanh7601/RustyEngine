@@ -128,7 +128,6 @@ impl SettingsApp {
         } else {
             Some(PathBuf::from(self.wallpaper_text.trim()))
         };
-        self.config.pause_smoothing = self.config.pause_smoothing.clamp(0.0, 0.5);
         let mut message = "Settings saved";
         if let Err(error) = self.config.save_to(&self.config_path) {
             message = "Could not save settings";
@@ -526,10 +525,7 @@ impl SettingsApp {
             }
             Page::GameMode => {
                 theme::title(ui, "Game Mode");
-                ui.label("When the host reports a Game Mode exit, the status bar shows it.");
-                ui.label("Editing a game process list isn't available in this window yet.");
-                ui.label("To pause for specific apps, add rules under Performance.");
-                return;
+                self.game_mode(ui);
             }
             Page::General => {
                 theme::title(ui, "General");
@@ -567,47 +563,92 @@ impl SettingsApp {
         }
     }
 
+    fn game_mode(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(&mut self.config.game_mode, "Pause wallpaper while gaming");
+        ui.weak("Works alongside your Performance settings.");
+        ui.add_space(12.0);
+        ui.add_enabled_ui(self.config.game_mode, |ui| {
+            ui.checkbox(
+                &mut self.config.game_mode_borderless,
+                "Also detect borderless fullscreen",
+            );
+            ui.weak("Any app in front that fills a screen counts, including fullscreen video.");
+            ui.add_space(12.0);
+            ui.heading("Always treat as games");
+            ui.weak("Pauses while one of these has a window that is not minimized.");
+            let mut remove = None;
+            for (index, game) in self.config.games.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(game);
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(index);
+                    }
+                });
+            }
+            if let Some(index) = remove {
+                self.config.games.remove(index);
+            }
+            if ui.button("+ Add game").clicked() {
+                let picked = rfd::FileDialog::new()
+                    .add_filter("Applications", &["exe"])
+                    .pick_file();
+                if let Some(name) = picked.as_ref().and_then(|path| path.file_name()) {
+                    let name = name.to_string_lossy().into_owned();
+                    if !self.config.games.contains(&name) {
+                        self.config.games.push(name);
+                    }
+                }
+            }
+        });
+    }
+
     fn performance(&mut self, ui: &mut egui::Ui) {
         ui.checkbox(
             &mut self.config.hardware_acceleration,
             "Use hardware acceleration when available",
         );
-        ui.weak("When enabled, Windows chooses the hardware video decoder and GPU.");
         ui.add_space(12.0);
-        ui.heading("Pause algorithm");
+        ui.heading("Pause when windows cover the desktop");
         for (algorithm, label) in [
             (
                 PauseAlgorithm::Grid,
-                "Grid — pause when 95% of the screen is covered",
+                "Grid: windows cover 95% of the screen",
             ),
             (
                 PauseAlgorithm::Foreground,
-                "Foreground Process — pause when the foreground window covers the screen",
+                "Foreground: the active window fills the screen",
             ),
             (
                 PauseAlgorithm::AllProcess,
-                "All Process — pause when any single window covers the screen",
+                "All windows: any window fills the screen",
             ),
-            (
-                PauseAlgorithm::Direct3d,
-                "Direct3D (GameMode) — pause during exclusive fullscreen D3D",
-            ),
-            (PauseAlgorithm::Off, "Off — never auto-pause"),
+            (PauseAlgorithm::Off, "Off"),
         ] {
             ui.radio_value(&mut self.config.pause_algorithm, algorithm, label);
         }
+        ui.add_space(12.0);
+        ui.heading("Also pause");
+        ui.checkbox(&mut self.config.battery_pause, "On battery power");
         ui.checkbox(
-            &mut self.config.battery_pause,
-            "Pause when running on battery",
+            &mut self.config.battery_saver_pause,
+            "When battery saver is on",
         );
-        let mut smoothing = (self.config.pause_smoothing.clamp(0.0, 0.3) * 100.0).round() as u32;
-        if ui
-            .add(egui::Slider::new(&mut smoothing, 0..=30).text("Pause smoothing"))
-            .changed()
-        {
-            self.config.pause_smoothing = smoothing as f32 / 100.0;
-        }
-        ui.label("Pause rules");
+        ui.checkbox(
+            &mut self.config.remote_desktop_pause,
+            "During remote desktop",
+        );
+        ui.add(
+            egui::Slider::new(&mut self.config.resume_delay_ms, 0..=3000).text("Resume delay (ms)"),
+        );
+        ui.add(
+            egui::DragValue::new(&mut self.config.poll_interval_ms)
+                .range(50..=10_000)
+                .suffix(" ms")
+                .prefix("Check every "),
+        );
+        ui.add_space(12.0);
+        ui.heading("App rules");
+        ui.weak("Pause: while the app is open. Ignore: its windows never pause the wallpaper.");
         let mut remove = None;
         for (index, rule) in self.rules.iter_mut().enumerate() {
             ui.horizontal(|ui| {
@@ -643,12 +684,6 @@ impl SettingsApp {
                 });
             }
         }
-        ui.add(
-            egui::DragValue::new(&mut self.config.poll_interval_ms)
-                .range(50..=10_000)
-                .suffix(" ms")
-                .prefix("Poll interval: "),
-        );
     }
 }
 

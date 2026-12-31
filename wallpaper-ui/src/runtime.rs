@@ -6,15 +6,10 @@ use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-use windows::core::w;
-use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging as wm;
 
 /// Stops Windows opening a console window for the host.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const HOST_POLL_INTERVAL: Duration = Duration::from_millis(200);
-const WM_APP_PAUSE: u32 = wm::WM_APP + 1;
-const WM_APP_RESUME: u32 = wm::WM_APP + 2;
 
 pub(crate) struct WallpaperCore;
 
@@ -39,11 +34,18 @@ fn run(
     let mut child: Option<Child> = None;
     let mut active: Option<PathBuf> = None;
     let _ = status_tx.send(status.clone());
+    let hold = |pause| {
+        if let Err(error) = wallpaper_pause::request_pause(&config_path, pause) {
+            tracing::error!(%error, "could not change the pause request");
+        }
+    };
+    hold(false);
 
     loop {
         match command_rx.recv_timeout(HOST_POLL_INTERVAL) {
             Ok(Command::StartWallpaper(path)) => {
                 stop_child(&mut child);
+                hold(false);
                 active = Some(path.clone());
                 status = match start_host(&path, &config_path, &rules_path) {
                     Ok(host) => {
@@ -64,32 +66,8 @@ fn run(
                 status = Status::Stopped;
                 let _ = status_tx.send(status.clone());
             }
-            Ok(Command::PauseWallpaper) => {
-                if child.is_some() {
-                    if let Err(error) = signal_host(WM_APP_PAUSE) {
-                        tracing::error!(%error, "could not pause wallpaper host");
-                    } else if active.is_some() {
-                        status = Status::Paused {
-                            reason: "user".into(),
-                        };
-                        let _ = status_tx.send(status.clone());
-                    }
-                } else {
-                    tracing::error!("could not pause wallpaper: host window was not found");
-                }
-            }
-            Ok(Command::ResumeWallpaper) => {
-                if child.is_some() {
-                    if let Err(error) = signal_host(WM_APP_RESUME) {
-                        tracing::error!(%error, "could not resume wallpaper host");
-                    } else if let Some(path) = active.clone() {
-                        status = Status::Playing { scene: path };
-                        let _ = status_tx.send(status.clone());
-                    }
-                } else {
-                    tracing::error!("could not resume wallpaper: host window was not found");
-                }
-            }
+            Ok(Command::PauseWallpaper) => hold(true),
+            Ok(Command::ResumeWallpaper) => hold(false),
             Ok(Command::UpdateConfig(next)) => {
                 if let Err(error) = next.save_to(&config_path) {
                     tracing::error!(%error, "could not persist updated config");
@@ -136,7 +114,19 @@ fn run(
                             };
                             let _ = status_tx.send(status.clone());
                         }
-                        Ok(None) => {}
+                        Ok(None) => {
+                            let reason = wallpaper_pause::read_status(&config_path);
+                            let next = match &active {
+                                Some(path) if reason.is_empty() => Status::Playing {
+                                    scene: path.clone(),
+                                },
+                                _ => Status::Paused { reason },
+                            };
+                            if next != status {
+                                status = next;
+                                let _ = status_tx.send(status.clone());
+                            }
+                        }
                         Err(error) => {
                             child = None;
                             active = None;
@@ -170,13 +160,6 @@ fn restart_active(
         Err(reason) => Status::Failed { reason },
     };
     let _ = status_tx.send(status.clone());
-}
-
-fn signal_host(message: u32) -> Result<(), String> {
-    let hwnd = unsafe { wm::FindWindowW(w!("RustyEngineWallpaper"), None) }
-        .map_err(|error| error.to_string())?;
-    unsafe { wm::PostMessageW(hwnd, message, WPARAM(0), LPARAM(0)) }
-        .map_err(|error| error.to_string())
 }
 
 fn start_host(scene: &Path, config_path: &Path, rules_path: &Path) -> Result<Child, String> {
@@ -222,6 +205,9 @@ fn start_host(scene: &Path, config_path: &Path, rules_path: &Path) -> Result<Chi
             host.display()
         ));
     }
+
+    // A previous host may have left this saying "paused".
+    wallpaper_pause::clear_status(config_path);
 
     let log_path = host_log(config_path);
     if let Some(dir) = log_path.parent() {

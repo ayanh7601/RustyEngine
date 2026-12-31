@@ -1,13 +1,12 @@
 //! Window creation, placement, message pump, render loop and GDI fallback.
 
 use crate::logic::{self, Args};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use wallpaper_backend::backend::windows::{RealWin32, WindowsBackend};
 use wallpaper_backend::backend::{
     AttachOutcome, DesktopBackend, Hwnd, Layout, ShellTree, SurfaceHandle,
 };
-use wallpaper_pause::{adapter, evaluate, Snapshot};
+use wallpaper_pause::{Monitor, Settings};
 use wallpaper_render::{builtin_gradient, load_scene_package, RenderError, Renderer};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -22,10 +21,7 @@ const FRAME: Duration = Duration::from_millis(16);
 /// Consecutive failed frames (about a second) before giving up on wgpu.
 const MAX_RENDER_FAILURES: u32 = 60;
 const CLASS: PCWSTR = w!("RustyEngineWallpaper");
-pub(crate) const WM_APP_PAUSE: u32 = wm::WM_APP + 1;
-pub(crate) const WM_APP_RESUME: u32 = wm::WM_APP + 2;
 pub(crate) const WM_APP_QUIT: u32 = wm::WM_APP + 3;
-static MANUAL_PAUSE: AtomicBool = AtomicBool::new(false);
 
 // SAFETY (all blocks below): handles are owned by this thread or checked by the
 // callee, and every pointer passed outlives its call.
@@ -40,14 +36,6 @@ const _: () = {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
-        WM_APP_PAUSE => {
-            MANUAL_PAUSE.store(true, Ordering::Relaxed);
-            LRESULT(0)
-        }
-        WM_APP_RESUME => {
-            MANUAL_PAUSE.store(false, Ordering::Relaxed);
-            LRESULT(0)
-        }
         WM_APP_QUIT => {
             unsafe { wm::PostQuitMessage(0) };
             LRESULT(0)
@@ -285,28 +273,8 @@ fn render(renderer: &mut Renderer) -> Result<(), RenderError> {
     }
 }
 
-/// What might have caused a pause, for `--debug`.
-fn log_candidates(snapshot: &Snapshot, display: &str) {
-    let candidates = snapshot.windows.iter().filter(|w| {
-        w.monitor == display && w.is_visible && !w.is_cloaked && !w.is_layered && !w.is_tool_window
-    });
-    for w in candidates {
-        tracing::debug!(
-            process = %w.process_name,
-            hwnd = w.hwnd,
-            rect = ?w.rect,
-            maximized = w.is_maximized,
-            "window on display"
-        );
-    }
-}
-
 pub fn run(args: &Args) -> Result<(), String> {
-    let loaded = logic::load_pause_config(args)?;
-    let config = loaded.config;
-    let pause_enabled = loaded.enabled;
-    let evaluate_every = loaded.poll_interval;
-    tracing::info!(strategy = ?config.strategy, enabled = pause_enabled, "pause configuration loaded");
+    let settings = Settings::load(args.config.as_deref(), args.app_rules.as_deref())?;
     // On the raised desktop (Windows 11 24H2+), GDI painting only shows in a
     // layered child. Media is always painted with GDI.
     let window = Window::create(args.no_wgpu)?;
@@ -338,9 +306,7 @@ pub fn run(args: &Args) -> Result<(), String> {
     let mut renderer = start_renderer(args, &window);
     let mut failures = 0u32;
 
-    let mut paused = None;
-    let mut last_eval: Option<Instant> = None;
-    let mut was_manual_paused = false;
+    let mut pause = Monitor::new(settings, args.config.clone(), monitor.clone());
     let mut frames = 0u64;
 
     // Time the run from here, so slow start-up (first wgpu init) does not use it up.
@@ -349,35 +315,13 @@ pub fn run(args: &Args) -> Result<(), String> {
         if args.run_for.is_some_and(|limit| started.elapsed() >= limit) {
             break;
         }
-        let manual_pause = MANUAL_PAUSE.load(Ordering::Relaxed);
-        if manual_pause {
-            paused = Some(true);
-        } else if was_manual_paused {
-            // Re-evaluate immediately after a user resume.
-            last_eval = None;
-        }
-        was_manual_paused = manual_pause;
         let frame_start = Instant::now();
-        if last_eval.is_none_or(|at| at.elapsed() >= evaluate_every) {
-            let snapshot = adapter::collect_snapshot();
-            let now = if pause_enabled {
-                let decision = evaluate(&snapshot, &config);
-                logic::is_paused(&decision, &monitor)
-            } else {
-                false
-            } || MANUAL_PAUSE.load(Ordering::Relaxed);
-            if paused != Some(now) {
-                tracing::info!("pause decision: paused={now} display={monitor}");
-                log_candidates(&snapshot, &monitor);
-                paused = Some(now);
+        let paused = Some(pause.poll());
+        if let Some(renderer) = renderer.as_mut() {
+            let (width, height) = client_size(window.0);
+            if width > 0 && height > 0 && renderer.size() != (width, height) {
+                renderer.resize(width, height);
             }
-            if let Some(renderer) = renderer.as_mut() {
-                let (width, height) = client_size(window.0);
-                if width > 0 && height > 0 && renderer.size() != (width, height) {
-                    renderer.resize(width, height);
-                }
-            }
-            last_eval = Some(Instant::now());
         }
         if paused != Some(true) {
             match renderer.as_mut().map(render) {
