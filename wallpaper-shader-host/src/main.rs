@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Attaches a window to the desktop and renders into it with wgpu, or cycles a
 //! GDI color if wgpu is unavailable. Pauses when the primary display is covered.
 
@@ -28,7 +29,6 @@ fn init_logging(debug: bool) {
         .init();
 }
 
-#[cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 fn main() -> ExitCode {
     let args = match logic::Args::parse(std::env::args().skip(1)) {
         Ok(args) => args,
