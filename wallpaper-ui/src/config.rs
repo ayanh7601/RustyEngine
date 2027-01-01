@@ -3,6 +3,15 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Config {
     /// Path to the active wallpaper (video file, shader scene dir, or image).
@@ -28,6 +37,10 @@ pub struct Config {
     /// Start at login.
     #[serde(default)]
     pub start_on_boot: bool,
+    #[serde(default)]
+    pub theme: ThemeChoice,
+    #[serde(default)]
+    pub debug_mode: bool,
     /// Pause on battery power.
     #[serde(default = "default_true")]
     pub battery_pause: bool,
@@ -54,6 +67,8 @@ impl Default for Config {
             remote_desktop_pause: false,
             resume_delay_ms: default_resume_delay(),
             start_on_boot: false,
+            theme: ThemeChoice::System,
+            debug_mode: false,
             battery_pause: true,
             mute: true,
             hardware_acceleration: default_true(),
@@ -248,6 +263,8 @@ mod tests {
             remote_desktop_pause: true,
             resume_delay_ms: 900,
             start_on_boot: true,
+            theme: ThemeChoice::Dark,
+            debug_mode: true,
             battery_pause: false,
             mute: false,
             hardware_acceleration: false,

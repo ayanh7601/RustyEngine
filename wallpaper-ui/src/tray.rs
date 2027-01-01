@@ -170,8 +170,8 @@ pub(crate) fn run(options: LaunchOptions) -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("RustyWallpaper")
             .with_icon(app_icon)
-            .with_inner_size([800.0, 600.0])
-            .with_min_inner_size([720.0, 480.0])
+            .with_inner_size([960.0, 660.0])
+            .with_min_inner_size([760.0, 520.0])
             .with_visible(show_settings),
         ..Default::default()
     };
@@ -421,7 +421,9 @@ fn create_tray(
         pause: pause_item,
         resume: resume_item,
     };
-    let icon_bytes = image::load_from_memory(include_bytes!("../assets/tray.png"))?.into_rgba8();
+    let icon_bytes = image::load_from_memory(include_bytes!("../assets/app.png"))?.into_rgba8();
+    let icon_bytes =
+        image::imageops::resize(&icon_bytes, 32, 32, image::imageops::FilterType::Lanczos3);
     let icon = Icon::from_rgba(icon_bytes.into_raw(), 32, 32)?;
     let tray = TrayIconBuilder::new()
         .with_tooltip("RustyWallpaper")

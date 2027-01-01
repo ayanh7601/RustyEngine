@@ -11,6 +11,7 @@ struct Args {
     start_hidden: bool,
     config_path: Option<PathBuf>,
     list_commands: bool,
+    console: Option<PathBuf>,
 }
 
 impl Args {
@@ -21,6 +22,7 @@ impl Args {
                 "--settings" => parsed.show_settings = true,
                 "--start-hidden" => parsed.start_hidden = true,
                 "--list-commands" => parsed.list_commands = true,
+                "--console" => parsed.console = args.next().map(PathBuf::from),
                 "--config" => {
                     let path = args
                         .next()
@@ -56,15 +58,32 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    tracing_subscriber::fmt()
-        .with_max_level(Level::INFO)
-        .with_writer(std::io::stderr)
-        .init();
+    #[cfg(windows)]
+    if let Some(host_log) = &args.console {
+        return Ok(wallpaper_ui::run_console(host_log)?);
+    }
+    init_logging();
     wallpaper_ui::run(LaunchOptions {
         show_settings: args.show_settings,
         start_hidden: args.start_hidden,
         config_path: args.config_path,
     })
+}
+
+/// Logs go to a file the debug console can follow.
+fn init_logging() {
+    let builder = tracing_subscriber::fmt()
+        .with_max_level(Level::INFO)
+        .with_ansi(false);
+    #[cfg(windows)]
+    let file = std::fs::File::create(wallpaper_ui::app_log());
+    #[cfg(not(windows))]
+    let file: std::io::Result<std::fs::File> = Err(std::io::ErrorKind::Unsupported.into());
+    match file {
+        Ok(file) => builder.with_writer(std::sync::Arc::new(file)).init(),
+        Err(_) => builder.with_writer(std::io::stderr).init(),
+    }
+    std::panic::set_hook(Box::new(|info| tracing::error!("crash: {info}")));
 }
 
 #[cfg(test)]

@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
+mod views;
+
 pub(crate) enum UiEvent {
     OpenLibrary,
     OpenGeneral,
@@ -33,6 +35,10 @@ pub(crate) struct SettingsLaunch {
 pub(crate) struct SettingsApp {
     config: Config,
     rules: Vec<AppRule>,
+    saved: Config,
+    saved_rules: Vec<AppRule>,
+    console: Option<std::process::Child>,
+    logo: Option<egui::TextureHandle>,
     wallpaper_text: String,
     library_dir: PathBuf,
     scene_dir: PathBuf,
@@ -90,7 +96,11 @@ impl SettingsApp {
             .wallpaper
             .as_ref()
             .map_or_else(String::new, |path| path.display().to_string());
-        Self {
+        let mut app = Self {
+            saved: launch.config.clone(),
+            saved_rules: launch.rules.clone(),
+            console: None,
+            logo: None,
             config: launch.config,
             rules: launch.rules,
             wallpaper_text,
@@ -100,11 +110,7 @@ impl SettingsApp {
             selected_path,
             search: String::new(),
             filter: MediaFilter::All,
-            page: if launch.show_settings {
-                Page::General
-            } else {
-                Page::Wallpaper
-            },
+            page: Page::Wallpaper,
             toast: None,
             show_add: false,
             add_url: String::new(),
@@ -119,6 +125,47 @@ impl SettingsApp {
             visible: launch.show_settings,
             first_frame: true,
             visibility: launch.visibility,
+        };
+        if app.config.debug_mode {
+            app.open_console();
+        }
+        app
+    }
+
+    fn open_console(&mut self) {
+        self.close_console();
+        match crate::console::spawn(&crate::runtime::host_log(&self.config_path)) {
+            Ok(child) => self.console = Some(child),
+            Err(error) => tracing::error!(%error, "could not open the debug console"),
+        }
+    }
+
+    fn close_console(&mut self) {
+        if let Some(mut child) = self.console.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// Takes effect at once, without saving other pending edits.
+    fn set_debug(&mut self, on: bool) {
+        self.config.debug_mode = on;
+        self.saved.debug_mode = on;
+        self.persist();
+        if on {
+            self.open_console();
+        } else {
+            self.close_console();
+        }
+        // Restarts the wallpaper so it picks up the log level.
+        let _ = self
+            .command_tx
+            .send(Command::UpdateConfig(self.saved.clone()));
+    }
+
+    fn persist(&mut self) {
+        if let Err(error) = self.saved.save_to(&self.config_path) {
+            tracing::error!(%error, "could not save config");
         }
     }
 
@@ -129,6 +176,13 @@ impl SettingsApp {
             Some(PathBuf::from(self.wallpaper_text.trim()))
         };
         let mut message = "Settings saved";
+        if self.config.start_on_boot != self.saved.start_on_boot {
+            if let Err(error) = set_start_with_windows(self.config.start_on_boot) {
+                message = "Could not change startup setting";
+                tracing::error!(%error, "could not change startup setting");
+                self.config.start_on_boot = self.saved.start_on_boot;
+            }
+        }
         if let Err(error) = self.config.save_to(&self.config_path) {
             message = "Could not save settings";
             tracing::error!(%error, "could not save config");
@@ -137,6 +191,8 @@ impl SettingsApp {
             message = "Could not save app rules";
             tracing::error!(%error, "could not save app rules");
         }
+        self.saved = self.config.clone();
+        self.saved_rules = self.rules.clone();
         self.toast = Some((message, std::time::Instant::now()));
         let _ = self
             .command_tx
@@ -257,156 +313,6 @@ impl SettingsApp {
             .collect()
     }
 
-    fn library_page(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            theme::title(ui, "Wallpaper");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(theme::primary("Add wallpaper")).clicked() {
-                    self.show_add = true;
-                    self.add_error = None;
-                }
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Search library")
-                        .desired_width(200.0),
-                );
-            });
-        });
-        ui.horizontal(|ui| {
-            for (filter, label) in [
-                (MediaFilter::All, "All"),
-                (MediaFilter::Video, "Video"),
-                (MediaFilter::Web, "Web"),
-                (MediaFilter::Scene, "Scene"),
-                (MediaFilter::Image, "Image"),
-            ] {
-                ui.selectable_value(&mut self.filter, filter, label);
-            }
-        });
-        ui.add_space(8.0);
-
-        let items = self.visible_items();
-        if items.is_empty() {
-            ui.vertical_centered(|ui| {
-                ui.add_space(72.0);
-                if self.items.is_empty() {
-                    ui.heading("Your library is empty");
-                    ui.label("Add a video, image or shader scene to get started.");
-                } else {
-                    ui.heading("No matching wallpapers");
-                    if ui.button("Clear search and filter").clicked() {
-                        self.search.clear();
-                        self.filter = MediaFilter::All;
-                    }
-                }
-            });
-            return;
-        }
-
-        let columns = ((ui.available_width() / 232.0) as usize).max(1);
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for row in items.chunks(columns) {
-                ui.horizontal_top(|ui| {
-                    for item in row {
-                        self.library_card(ui, item);
-                    }
-                });
-            }
-        });
-    }
-
-    fn library_card(&mut self, ui: &mut egui::Ui, item: &LibraryItem) {
-        let selected = self.selected_path.as_ref() == Some(&item.path);
-        let applied = self.config.wallpaper.as_ref() == Some(&item.path);
-        ui.vertical(|ui| {
-            ui.set_width(220.0);
-            let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(220.0, 124.0), egui::Sense::click());
-            theme::art(
-                ui,
-                rect,
-                media_color(item.media_type),
-                item.media_type.label(),
-            );
-            if selected || response.hovered() || response.has_focus() {
-                let color = if selected { theme::ACCENT } else { theme::LINE };
-                ui.painter().rect_stroke(
-                    rect,
-                    8.0,
-                    egui::Stroke::new(2.0_f32, color),
-                    egui::StrokeKind::Outside,
-                );
-            }
-            if response.clicked() {
-                self.selected_path = Some(item.path.clone());
-            }
-            if response.double_clicked() && can_apply(item.media_type) {
-                self.apply(item.path.clone());
-            }
-            response.context_menu(|ui| {
-                if ui.button("Copy path").clicked() {
-                    ui.ctx().copy_text(item.path.display().to_string());
-                    ui.close_menu();
-                }
-                if ui.button("Remove from library").clicked() {
-                    self.confirm_remove = Some(item.path.clone());
-                    ui.close_menu();
-                }
-            });
-            ui.add(egui::Label::new(egui::RichText::new(&item.title).strong()).truncate());
-            if applied {
-                ui.colored_label(theme::ACCENT, "Applied");
-            } else {
-                ui.weak(item.media_type.label());
-            }
-        });
-    }
-
-    fn details_pane(&mut self, ui: &mut egui::Ui) {
-        let selected = self
-            .items
-            .iter()
-            .find(|item| Some(&item.path) == self.selected_path.as_ref())
-            .cloned();
-        let Some(item) = selected else {
-            ui.weak("Select a wallpaper to see its details.");
-            return;
-        };
-        let size = egui::vec2(ui.available_width(), 150.0);
-        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        theme::art(
-            ui,
-            rect,
-            media_color(item.media_type),
-            item.media_type.label(),
-        );
-        ui.heading(&item.title);
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(item.path.display().to_string())
-                    .small()
-                    .weak(),
-            )
-            .wrap(),
-        );
-        ui.add_space(8.0);
-        if !can_apply(item.media_type) {
-            ui.weak("This type can't be applied yet.");
-        }
-        if ui
-            .add_enabled(
-                can_apply(item.media_type),
-                theme::primary("Apply wallpaper"),
-            )
-            .clicked()
-        {
-            self.apply(item.path.clone());
-        }
-        if ui.button("Remove from library").clicked() {
-            self.confirm_remove = Some(item.path);
-        }
-    }
-
     fn add_dialog(&mut self, ctx: &egui::Context) {
         if !self.show_add {
             return;
@@ -459,7 +365,7 @@ impl SettingsApp {
                     }
                 });
                 if let Some(error) = &self.add_error {
-                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+                    ui.colored_label(egui::Color32::from_rgb(220, 70, 60), error);
                 }
                 if ui.button("Close").clicked() {
                     self.show_add = false;
@@ -516,175 +422,6 @@ impl SettingsApp {
                 });
             });
     }
-
-    fn settings_page(&mut self, ui: &mut egui::Ui) {
-        match self.page {
-            Page::Performance => {
-                theme::title(ui, "Performance");
-                self.performance(ui);
-            }
-            Page::GameMode => {
-                theme::title(ui, "Game Mode");
-                self.game_mode(ui);
-            }
-            Page::General => {
-                theme::title(ui, "General");
-                ui.checkbox(&mut self.config.start_on_boot, "Start at login");
-                ui.weak(
-                    "Saved to config. Check that Windows startup registration works on your build.",
-                );
-                ui.checkbox(&mut self.config.mute, "Mute wallpaper audio");
-                ui.weak("Audio support is coming soon.");
-                ui.add_space(12.0);
-                ui.label("Config file");
-                ui.weak(self.config_path.display().to_string());
-                if ui.button("Open config folder").clicked() {
-                    if let Some(dir) = self.config_path.parent() {
-                        if let Err(error) = std::process::Command::new("explorer").arg(dir).spawn()
-                        {
-                            tracing::error!(%error, "could not open config folder");
-                        }
-                    }
-                }
-            }
-            _ => {
-                theme::title(ui, "About");
-                ui.label(concat!("RustyWallpaper ", env!("CARGO_PKG_VERSION")));
-                ui.hyperlink_to(
-                    "Source on GitHub",
-                    "https://github.com/ayanh7601/RustyEngine",
-                );
-                return;
-            }
-        }
-        ui.add_space(16.0);
-        if ui.add(theme::primary("Save settings")).clicked() {
-            self.save();
-        }
-    }
-
-    fn game_mode(&mut self, ui: &mut egui::Ui) {
-        ui.checkbox(&mut self.config.game_mode, "Pause wallpaper while gaming");
-        ui.weak("Works alongside your Performance settings.");
-        ui.add_space(12.0);
-        ui.add_enabled_ui(self.config.game_mode, |ui| {
-            ui.checkbox(
-                &mut self.config.game_mode_borderless,
-                "Also detect borderless fullscreen",
-            );
-            ui.weak("Any app in front that fills a screen counts, including fullscreen video.");
-            ui.add_space(12.0);
-            ui.heading("Always treat as games");
-            ui.weak("Pauses while one of these has a window that is not minimized.");
-            let mut remove = None;
-            for (index, game) in self.config.games.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(game);
-                    if ui.small_button("Remove").clicked() {
-                        remove = Some(index);
-                    }
-                });
-            }
-            if let Some(index) = remove {
-                self.config.games.remove(index);
-            }
-            if ui.button("+ Add game").clicked() {
-                let picked = rfd::FileDialog::new()
-                    .add_filter("Applications", &["exe"])
-                    .pick_file();
-                if let Some(name) = picked.as_ref().and_then(|path| path.file_name()) {
-                    let name = name.to_string_lossy().into_owned();
-                    if !self.config.games.contains(&name) {
-                        self.config.games.push(name);
-                    }
-                }
-            }
-        });
-    }
-
-    fn performance(&mut self, ui: &mut egui::Ui) {
-        ui.checkbox(
-            &mut self.config.hardware_acceleration,
-            "Use hardware acceleration when available",
-        );
-        ui.add_space(12.0);
-        ui.heading("Pause when windows cover the desktop");
-        for (algorithm, label) in [
-            (
-                PauseAlgorithm::Grid,
-                "Grid: windows cover 95% of the screen",
-            ),
-            (
-                PauseAlgorithm::Foreground,
-                "Foreground: the active window fills the screen",
-            ),
-            (
-                PauseAlgorithm::AllProcess,
-                "All windows: any window fills the screen",
-            ),
-            (PauseAlgorithm::Off, "Off"),
-        ] {
-            ui.radio_value(&mut self.config.pause_algorithm, algorithm, label);
-        }
-        ui.add_space(12.0);
-        ui.heading("Also pause");
-        ui.checkbox(&mut self.config.battery_pause, "On battery power");
-        ui.checkbox(
-            &mut self.config.battery_saver_pause,
-            "When battery saver is on",
-        );
-        ui.checkbox(
-            &mut self.config.remote_desktop_pause,
-            "During remote desktop",
-        );
-        ui.add(
-            egui::Slider::new(&mut self.config.resume_delay_ms, 0..=3000).text("Resume delay (ms)"),
-        );
-        ui.add(
-            egui::DragValue::new(&mut self.config.poll_interval_ms)
-                .range(50..=10_000)
-                .suffix(" ms")
-                .prefix("Check every "),
-        );
-        ui.add_space(12.0);
-        ui.heading("App rules");
-        ui.weak("Pause: while the app is open. Ignore: its windows never pause the wallpaper.");
-        let mut remove = None;
-        for (index, rule) in self.rules.iter_mut().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(truncate_path(&rule.path));
-                if ui
-                    .button(match rule.rule {
-                        AppRuleType::Pause => "Pause",
-                        AppRuleType::Ignore => "Ignore",
-                    })
-                    .clicked()
-                {
-                    rule.rule = match rule.rule {
-                        AppRuleType::Pause => AppRuleType::Ignore,
-                        AppRuleType::Ignore => AppRuleType::Pause,
-                    };
-                }
-                if ui.small_button("Remove").clicked() {
-                    remove = Some(index);
-                }
-            });
-        }
-        if let Some(index) = remove {
-            self.rules.remove(index);
-        }
-        if ui.button("+ Add rule").clicked() {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Applications", &["exe"])
-                .pick_file()
-            {
-                self.rules.push(AppRule {
-                    path: path.to_string_lossy().into_owned(),
-                    rule: AppRuleType::Pause,
-                });
-            }
-        }
-    }
 }
 
 /// The host may hold the file for a moment after being told to stop.
@@ -708,6 +445,9 @@ fn item_is_web_url(path: &std::path::Path) -> bool {
 
 impl eframe::App for SettingsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.first_frame {
+            theme::set(ctx, self.config.theme);
+        }
         while let Ok(event) = self.ui_rx.try_recv() {
             match event {
                 UiEvent::OpenLibrary => {
@@ -727,6 +467,9 @@ impl eframe::App for SettingsApp {
                     ctx.request_repaint();
                 }
                 UiEvent::Status(status) => {
+                    if status != self.status {
+                        tracing::info!("status: {status:?}");
+                    }
                     self.status = status;
                     if self.visibility.load(Ordering::Relaxed) {
                         self.visible = true;
@@ -765,54 +508,7 @@ impl eframe::App for SettingsApp {
             return;
         }
 
-        let name = self.config.wallpaper.as_ref().and_then(|p| p.file_name());
-        let name = name.map_or_else(
-            || "No wallpaper".into(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        egui::TopBottomPanel::bottom("status_bar")
-            .frame(theme::side(theme::PANEL))
-            .show(ctx, |ui| {
-                let algorithm = self.config.pause_algorithm;
-                if let Some(command) = crate::ui::status_bar(ui, &self.status, &name, algorithm) {
-                    let _ = self.command_tx.send(command);
-                }
-            });
-        egui::SidePanel::left("navigation")
-            .exact_width(176.0)
-            .resizable(false)
-            .frame(theme::side(theme::PANEL))
-            .show(ctx, |ui| {
-                ui.label(egui::RichText::new("RustyWallpaper").size(18.0).strong());
-                ui.add_space(16.0);
-                for (page, label) in [
-                    (Page::Wallpaper, "Wallpaper"),
-                    (Page::Performance, "Performance"),
-                    (Page::GameMode, "Game Mode"),
-                    (Page::General, "General"),
-                    (Page::About, "About"),
-                ] {
-                    let item = egui::SelectableLabel::new(self.page == page, label);
-                    if ui.add_sized([ui.available_width(), 34.0], item).clicked() {
-                        self.page = page;
-                    }
-                }
-            });
-        if self.page == Page::Wallpaper && ctx.screen_rect().width() >= 900.0 {
-            egui::SidePanel::right("details")
-                .resizable(true)
-                .default_width(282.0)
-                .frame(theme::side(theme::PANEL))
-                .show(ctx, |ui| self.details_pane(ui));
-        }
-        egui::CentralPanel::default()
-            .frame(theme::side(theme::BG))
-            .show(ctx, |ui| match self.page {
-                Page::Wallpaper => self.library_page(ui),
-                _ => {
-                    egui::ScrollArea::vertical().show(ui, |ui| self.settings_page(ui));
-                }
-            });
+        self.render(ctx);
         self.add_dialog(ctx);
         self.confirm_remove_dialog(ctx);
         if let Some((message, since)) = self.toast {
@@ -831,14 +527,23 @@ impl eframe::App for SettingsApp {
     }
 }
 
-fn media_color(media_type: MediaType) -> egui::Color32 {
-    match media_type {
-        MediaType::Video => egui::Color32::from_rgb(86, 56, 49),
-        MediaType::Web => egui::Color32::from_rgb(42, 76, 76),
-        MediaType::Scene => egui::Color32::from_rgb(96, 57, 42),
-        MediaType::Image => egui::Color32::from_rgb(65, 62, 78),
-        MediaType::Unknown => egui::Color32::from_rgb(52, 55, 61),
+/// Adds or removes the per-user "Run" entry.
+fn set_start_with_windows(on: bool) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    let mut command = std::process::Command::new("reg");
+    command.creation_flags(0x0800_0000); // no console flash
+    if on {
+        let run = format!("\"{}\" --start-hidden", std::env::current_exe()?.display());
+        command.args(["add", KEY, "/v", "RustyWallpaper", "/d", &run, "/f"]);
+    } else {
+        command.args(["delete", KEY, "/v", "RustyWallpaper", "/f"]);
     }
+    // Deleting an entry that is not there also "fails".
+    if !command.status()?.success() && on {
+        return Err(std::io::Error::other("reg.exe failed"));
+    }
+    Ok(())
 }
 
 fn can_apply(media_type: MediaType) -> bool {
@@ -846,19 +551,6 @@ fn can_apply(media_type: MediaType) -> bool {
         media_type,
         MediaType::Scene | MediaType::Video | MediaType::Image
     )
-}
-
-fn truncate_path(path: &str) -> String {
-    const MAX: usize = 48;
-    let chars: Vec<char> = path.chars().collect();
-    if chars.len() <= MAX {
-        path.to_owned()
-    } else {
-        format!(
-            "…{}",
-            chars[chars.len() - (MAX - 1)..].iter().collect::<String>()
-        )
-    }
 }
 
 const STARTER_SHADER: &str = r#"struct Uniforms { time: f32, speed: f32, hue: f32, _pad: f32, };

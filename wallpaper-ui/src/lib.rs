@@ -10,9 +10,11 @@ mod settings;
 #[cfg(windows)]
 mod theme;
 #[cfg(windows)]
-mod tray;
+mod console;
 #[cfg(windows)]
-mod ui;
+pub use console::{app_log, run as run_console};
+#[cfg(windows)]
+mod tray;
 
 pub use config::{AppRule, AppRuleType, AppRules, Config, PauseAlgorithm};
 

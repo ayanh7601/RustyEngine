@@ -223,6 +223,11 @@ fn start_host(scene: &Path, config_path: &Path, rules_path: &Path) -> Result<Chi
     ProcessCommand::new(&host)
         .arg(if is_scene { "--scene" } else { "--media" })
         .arg(scene)
+        .args(
+            crate::config::Config::load_from(config_path)
+                .debug_mode
+                .then_some("--debug"),
+        )
         .arg("--config")
         .arg(config_path)
         .arg("--app-rules")
@@ -236,7 +241,7 @@ fn start_host(scene: &Path, config_path: &Path, rules_path: &Path) -> Result<Chi
         .map_err(|error| format!("could not launch {}: {error}", host.display()))
 }
 
-fn host_log(config_path: &Path) -> PathBuf {
+pub(crate) fn host_log(config_path: &Path) -> PathBuf {
     config_path.with_file_name("wallpaper-host.log")
 }
 
